@@ -1,0 +1,240 @@
+// server.js
+//
+// Zero-dependency HTTP server: session index, live SSE replay+tail, and
+// static file serving for the (currently placeholder) frontend.
+
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promises as fsp } from 'node:fs';
+
+import { listSessions } from './lib/sessions.js';
+import { createSessionTailer } from './lib/tailer.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const PUBLIC_ROOT_WITH_SEP = path.resolve(PUBLIC_DIR) + path.sep;
+
+const SAFE_PARAM = /^[A-Za-z0-9._-]+$/;
+const KEEPALIVE_MS = 15000;
+
+const CONTENT_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+};
+
+function isSafeParam(value) {
+  return typeof value === 'string' && value.length > 0 && SAFE_PARAM.test(value) && !value.includes('..');
+}
+
+function sendJson(res, statusCode, body) {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+/**
+ * Resolve a request pathname to an absolute path inside PUBLIC_DIR, or null
+ * if it would escape (path traversal). Resolves first, then checks
+ * containment -- never trusts the raw string.
+ * @param {string} pathname
+ * @returns {string|null}
+ */
+function resolveStaticPath(pathname) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  const relative = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const resolved = path.resolve(PUBLIC_DIR, relative);
+  if (resolved !== path.resolve(PUBLIC_DIR) && !resolved.startsWith(PUBLIC_ROOT_WITH_SEP)) {
+    return null;
+  }
+  return resolved;
+}
+
+async function serveStatic(req, res, pathname) {
+  const resolved = resolveStaticPath(pathname);
+  if (resolved === null) {
+    sendJson(res, 404, { error: 'not found' });
+    return;
+  }
+  let data;
+  try {
+    const st = await fsp.stat(resolved);
+    if (!st.isFile()) throw new Error('not a file');
+    data = await fsp.readFile(resolved);
+  } catch {
+    sendJson(res, 404, { error: 'not found' });
+    return;
+  }
+  const ext = path.extname(resolved);
+  const contentType = CONTENT_TYPES[ext] || 'application/octet-stream';
+  res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': data.length });
+  res.end(data);
+}
+
+async function handleSessions(req, res, projectsDir) {
+  try {
+    const sessions = await listSessions(projectsDir);
+    sendJson(res, 200, sessions);
+  } catch (err) {
+    sendJson(res, 500, { error: 'failed to list sessions', message: String(err && err.message) });
+  }
+}
+
+function handleStream(req, res, projectsDir, url, onStreamOpen, onStreamClose) {
+  const slug = url.searchParams.get('slug');
+  const sessionId = url.searchParams.get('session');
+
+  if (!isSafeParam(slug) || !isSafeParam(sessionId)) {
+    sendJson(res, 404, { error: 'invalid session reference' });
+    return;
+  }
+
+  const mainFilePath = path.join(projectsDir, slug, `${sessionId}.jsonl`);
+
+  // Attach the disconnect guard before the async stat, not after: if the
+  // client disconnects during the stat gap, 'close' has already fired by
+  // the time openStream() would otherwise register its listeners, and
+  // cleanup() would never run (leaking the tailer's polls and timers).
+  let closedBeforeOpen = false;
+  function markClosedBeforeOpen() {
+    closedBeforeOpen = true;
+  }
+  req.on('close', markClosedBeforeOpen);
+  res.on('close', markClosedBeforeOpen);
+
+  fsp
+    .stat(mainFilePath)
+    .then((st) => {
+      if (!st.isFile()) throw new Error('not a file');
+      openStream();
+    })
+    .catch(() => {
+      if (closedBeforeOpen) return;
+      sendJson(res, 404, { error: 'session not found' });
+    });
+
+  function openStream() {
+    req.off('close', markClosedBeforeOpen);
+    res.off('close', markClosedBeforeOpen);
+
+    if (closedBeforeOpen || req.destroyed || res.destroyed || res.writableEnded) {
+      return;
+    }
+
+    onStreamOpen();
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    res.flushHeaders();
+
+    const tailer = createSessionTailer({
+      projectsDir,
+      slug,
+      sessionId,
+      onEvent(event) {
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      },
+    });
+
+    const keepaliveTimer = setInterval(() => {
+      res.write(': keepalive\n\n');
+    }, KEEPALIVE_MS);
+
+    let cleaned = false;
+    function cleanup() {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(keepaliveTimer);
+      tailer.stop();
+      onStreamClose();
+    }
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+
+    tailer.start();
+  }
+}
+
+function requestListener(projectsDir, getActiveStreams, incStreams, decStreams) {
+  return (req, res) => {
+    let url;
+    try {
+      url = new URL(req.url, 'http://localhost');
+    } catch {
+      sendJson(res, 404, { error: 'bad request' });
+      return;
+    }
+
+    const { pathname } = url;
+
+    if (pathname === '/api/sessions') {
+      handleSessions(req, res, projectsDir);
+      return;
+    }
+
+    if (pathname === '/api/stream') {
+      handleStream(req, res, projectsDir, url, incStreams, decStreams);
+      return;
+    }
+
+    if (pathname.startsWith('/api/')) {
+      sendJson(res, 404, { error: 'not found' });
+      return;
+    }
+
+    serveStatic(req, res, pathname);
+  };
+}
+
+/**
+ * Start the visualizer server.
+ * @param {{port?: number, projectsDir?: string}} opts
+ * @returns {Promise<{server: import('node:http').Server, port: number, activeStreams: () => number}>}
+ */
+export function startServer({
+  port = Number(process.env.PORT ?? 3000),
+  projectsDir = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects'),
+} = {}) {
+  return new Promise((resolve, reject) => {
+    let activeStreamCount = 0;
+    const incStreams = () => {
+      activeStreamCount += 1;
+    };
+    const decStreams = () => {
+      activeStreamCount -= 1;
+    };
+
+    const server = http.createServer(
+      requestListener(projectsDir, () => activeStreamCount, incStreams, decStreams)
+    );
+
+    server.on('error', reject);
+
+    server.listen(port, '127.0.0.1', () => {
+      const actualPort = server.address().port;
+      resolve({ server, port: actualPort, activeStreams: () => activeStreamCount });
+    });
+  });
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  startServer({}).then(({ port }) => {
+    console.log(`listening on http://localhost:${port}`);
+  });
+}
