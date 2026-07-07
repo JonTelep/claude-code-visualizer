@@ -1,0 +1,690 @@
+// public/app.js
+//
+// Frontend for visualize-claude-code: a session picker plus a live flow
+// chart of the normalized SSE event stream. Zero dependencies, no external
+// resources. This module's top-level body never touches document/window --
+// all DOM wiring happens inside main(), called by index.html once the page
+// loads. That keeps the pure parts (model reducer, input-summary rule,
+// view-mount functions) importable and testable under plain Node.
+
+// ---------------------------------------------------------------------
+// Pure: input summary rule
+// ---------------------------------------------------------------------
+
+/**
+ * Summarize a tool's `input` object into a one-line string for its chip,
+ * per the fixed rule table (Bash/command, Read|Write|Edit/file_path,
+ * Skill/skill, Agent/description, else: first 80 chars of JSON.stringify).
+ * @param {string} name
+ * @param {*} input
+ * @returns {string}
+ */
+export function summarizeInput(name, input) {
+  const safeInput = input && typeof input === 'object' ? input : {};
+  switch (name) {
+    case 'Bash':
+      return typeof safeInput.command === 'string' ? safeInput.command : '';
+    case 'Read':
+    case 'Write':
+    case 'Edit':
+      return typeof safeInput.file_path === 'string' ? safeInput.file_path : '';
+    case 'Skill':
+      return typeof safeInput.skill === 'string' ? safeInput.skill : '';
+    case 'Agent':
+      return typeof safeInput.description === 'string' ? safeInput.description : '';
+    default: {
+      let json;
+      try {
+        json = JSON.stringify(input);
+      } catch {
+        json = '';
+      }
+      if (typeof json !== 'string') json = '';
+      return json.length > 80 ? json.slice(0, 80) : json;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Pure: model reducer
+// ---------------------------------------------------------------------
+
+/**
+ * Create a fresh session view model.
+ * @returns {{title:string|null, agents: Map<string, object>}}
+ */
+export function createModel() {
+  return {
+    title: null,
+    agents: new Map(),
+  };
+}
+
+function ensureAgent(model, source) {
+  let agent = model.agents.get(source);
+  if (!agent) {
+    agent = {
+      agentId: source === 'main' ? 'main' : source,
+      agentType: source === 'main' ? null : null,
+      description: source === 'main' ? null : null,
+      parentToolUseId: null,
+      items: [],
+      // toolUseId -> item, for O(1) tool_end joins.
+      _toolIndex: new Map(),
+    };
+    model.agents.set(source, agent);
+  }
+  return agent;
+}
+
+/**
+ * Apply one normalized SSE event to the model, mutating it in place, and
+ * return a small change descriptor describing what a view layer should
+ * patch. Returning a descriptor (rather than forcing callers to diff the
+ * whole model) is what lets the DOM layer append/patch a single node per
+ * event instead of re-rendering the board.
+ * @param {object} model
+ * @param {object} event
+ * @returns {object|null} change descriptor, or null if nothing changed
+ */
+export function applyEvent(model, event) {
+  if (!event || typeof event !== 'object') return null;
+
+  switch (event.type) {
+    case 'session_title': {
+      model.title = event.title;
+      return { kind: 'title', title: event.title };
+    }
+
+    case 'prompt': {
+      const agent = ensureAgent(model, event.source);
+      const item = { kind: 'prompt', uuid: event.uuid, text: event.text };
+      agent.items.push(item);
+      return { kind: 'item', source: event.source, item };
+    }
+
+    case 'assistant_text': {
+      const agent = ensureAgent(model, event.source);
+      const item = { kind: 'assistant_text', uuid: event.uuid, text: event.text };
+      agent.items.push(item);
+      return { kind: 'item', source: event.source, item };
+    }
+
+    case 'tool_start': {
+      const agent = ensureAgent(model, event.source);
+      const item = {
+        kind: 'tool',
+        toolUseId: event.toolUseId,
+        name: event.name,
+        input: event.input,
+        status: 'running',
+        result: null,
+      };
+      agent.items.push(item);
+      agent._toolIndex.set(event.toolUseId, item);
+      return { kind: 'item', source: event.source, item };
+    }
+
+    case 'tool_end': {
+      const agent = ensureAgent(model, event.source);
+      const existing = agent._toolIndex.get(event.toolUseId);
+      if (existing) {
+        existing.status = event.isError ? 'error' : 'ok';
+        existing.result = event.result;
+        if (existing.name == null && event.name != null) existing.name = event.name;
+        return { kind: 'patch', source: event.source, item: existing };
+      }
+      // No matching tool_start (possible during replay races) -- append a
+      // standalone completed chip rather than dropping the event.
+      const item = {
+        kind: 'tool',
+        toolUseId: event.toolUseId,
+        name: event.name,
+        input: undefined,
+        status: event.isError ? 'error' : 'ok',
+        result: event.result,
+      };
+      agent.items.push(item);
+      agent._toolIndex.set(event.toolUseId, item);
+      return { kind: 'item', source: event.source, item };
+    }
+
+    case 'agent_spawn': {
+      const agent = ensureAgent(model, event.agentId);
+      agent.agentId = event.agentId;
+      agent.agentType = event.agentType;
+      agent.description = event.description;
+      agent.parentToolUseId = event.parentToolUseId;
+      return { kind: 'spawn', source: event.agentId };
+    }
+
+    default:
+      return null;
+  }
+}
+
+// ---------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------
+
+/**
+ * Hand-rolled relative time ("2m ago"), no date library.
+ * @param {number} mtimeMs
+ * @param {number} nowMs
+ * @returns {string}
+ */
+export function relativeTime(mtimeMs, nowMs) {
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  const diffMs = Math.max(0, now - mtimeMs);
+  const sec = Math.floor(diffMs / 1000);
+  if (sec < 5) return 'just now';
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ago`;
+  const day = Math.floor(hr / 24);
+  return `${day}d ago`;
+}
+
+/**
+ * Human-readable byte size.
+ * @param {number} bytes
+ * @returns {string}
+ */
+export function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = bytes / 1024;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  return `${value.toFixed(1)} ${units[unitIndex]}`;
+}
+
+/**
+ * Parse `#/` or `#/s/<slug>/<sessionId>` into a route descriptor.
+ * @param {string} hash
+ * @returns {{name:'picker'}|{name:'session', slug:string, sessionId:string}}
+ */
+export function parseHash(hash) {
+  const value = typeof hash === 'string' ? hash : '';
+  const trimmed = value.startsWith('#') ? value.slice(1) : value;
+  const parts = trimmed.split('/').filter((p) => p !== '');
+  if (parts.length >= 3 && parts[0] === 's') {
+    return { name: 'session', slug: decodeURIComponent(parts[1]), sessionId: decodeURIComponent(parts[2]) };
+  }
+  return { name: 'picker' };
+}
+
+/**
+ * Build the `#/s/<slug>/<sessionId>` hash for a session.
+ * @param {string} slug
+ * @param {string} sessionId
+ * @returns {string}
+ */
+export function sessionHash(slug, sessionId) {
+  return `#/s/${encodeURIComponent(slug)}/${encodeURIComponent(sessionId)}`;
+}
+
+// ---------------------------------------------------------------------
+// DOM layer -- everything below touches document/window, but only ever
+// from inside functions, never at module-evaluation time.
+// ---------------------------------------------------------------------
+
+const TOOL_ACCENTS = {
+  Skill: { prefix: '⚡ ', className: 'chip-skill' },
+  Agent: { prefix: '⇢ ', className: 'chip-agent' },
+};
+
+function clearChildren(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function el(tag, className) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  return node;
+}
+
+function text(str) {
+  return document.createTextNode(str == null ? '' : String(str));
+}
+
+/**
+ * Render the session picker rows into `container` from a sessions array.
+ * Static chrome (empty-state message) may use literal-string innerHTML;
+ * every session-derived string goes through textContent.
+ * @param {HTMLElement} container
+ * @param {Array<object>} sessions
+ * @param {(slug:string, sessionId:string) => void} onSelect
+ * @param {number} nowMs
+ */
+export function renderPicker(container, sessions, onSelect, nowMs) {
+  clearChildren(container);
+
+  const heading = el('h1', 'picker-heading');
+  heading.appendChild(text('Sessions'));
+  container.appendChild(heading);
+
+  if (!Array.isArray(sessions) || sessions.length === 0) {
+    const empty = el('p', 'picker-empty');
+    empty.appendChild(text('No sessions found.'));
+    container.appendChild(empty);
+    return;
+  }
+
+  const list = el('div', 'picker-list');
+  for (const session of sessions) {
+    const row = el('div', 'picker-row');
+    row.setAttribute('role', 'button');
+    row.setAttribute('tabindex', '0');
+
+    const main = el('div', 'picker-row-main');
+    const titleLine = el('div', 'picker-row-title');
+    titleLine.appendChild(text(session.title));
+    if (session.live) {
+      const badge = el('span', 'live-badge');
+      badge.appendChild(text('LIVE'));
+      titleLine.appendChild(badge);
+    }
+    main.appendChild(titleLine);
+
+    const cwdLine = el('div', 'picker-row-cwd');
+    cwdLine.appendChild(text(session.cwd));
+    main.appendChild(cwdLine);
+
+    row.appendChild(main);
+
+    const meta = el('div', 'picker-row-meta');
+    const time = el('span', 'picker-row-time');
+    time.appendChild(text(relativeTime(session.mtimeMs, nowMs)));
+    const size = el('span', 'picker-row-size');
+    size.appendChild(text(formatBytes(session.sizeBytes)));
+    meta.appendChild(time);
+    meta.appendChild(size);
+    row.appendChild(meta);
+
+    const activate = () => onSelect(session.projectSlug, session.sessionId);
+    row.addEventListener('click', activate);
+    row.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        activate();
+      }
+    });
+
+    list.appendChild(row);
+  }
+  container.appendChild(list);
+}
+
+function toolAccent(name) {
+  return TOOL_ACCENTS[name] || null;
+}
+
+function buildToolChip(item) {
+  const chip = el('div', `chip chip-tool status-${item.status}`);
+  chip.dataset.toolUseId = item.toolUseId == null ? '' : String(item.toolUseId);
+
+  const accent = toolAccent(item.name);
+  if (accent) chip.classList.add(accent.className);
+
+  const dot = el('span', 'chip-dot');
+  chip.appendChild(dot);
+
+  const label = el('span', 'chip-label');
+  const prefix = accent ? accent.prefix : '';
+  label.appendChild(text(`${prefix}${item.name == null ? '(unknown tool)' : item.name}`));
+  chip.appendChild(label);
+
+  const summary = el('span', 'chip-summary');
+  summary.appendChild(text(summarizeInput(item.name, item.input)));
+  chip.appendChild(summary);
+
+  return chip;
+}
+
+function patchToolChip(chip, item) {
+  chip.className = `chip chip-tool status-${item.status}`;
+  const accent = toolAccent(item.name);
+  if (accent) chip.classList.add(accent.className);
+}
+
+/**
+ * Build the DOM node for one model item. For tool items, also returns the
+ * chip element itself (distinct from the wrapper) so callers can index it
+ * for later status patches and edge-drawing without a querySelector.
+ * @param {object} item
+ * @returns {{node: Node, chip: Node|null}}
+ */
+function buildEntryNode(item) {
+  if (item.kind === 'prompt') {
+    const block = el('blockquote', 'entry entry-prompt');
+    block.appendChild(text(item.text));
+    return { node: block, chip: null };
+  }
+  if (item.kind === 'assistant_text') {
+    const p = el('p', 'entry entry-assistant-text');
+    p.appendChild(text(item.text));
+    return { node: p, chip: null };
+  }
+  // tool
+  const wrap = el('div', 'entry entry-tool');
+  const chip = buildToolChip(item);
+  wrap.appendChild(chip);
+  return { node: wrap, chip };
+}
+
+/**
+ * Build (or reuse) the DOM column for an agent and return its parts.
+ * @param {Map<string, object>} columnIndex source -> {columnEl, listEl, headerEl, itemNodes: Map}
+ * @param {HTMLElement} board
+ * @param {string} source
+ * @param {object} agent
+ * @param {string|null} sessionTitle
+ * @returns {object}
+ */
+function ensureColumn(columnIndex, board, source, agent, sessionTitle) {
+  let entry = columnIndex.get(source);
+  if (entry) return entry;
+
+  const columnEl = el('div', 'agent-column');
+  columnEl.dataset.source = source;
+
+  const headerEl = el('div', 'agent-header');
+  const nameEl = el('div', 'agent-header-name');
+  const descEl = el('div', 'agent-header-desc');
+  headerEl.appendChild(nameEl);
+  headerEl.appendChild(descEl);
+  columnEl.appendChild(headerEl);
+
+  const listEl = el('div', 'agent-items');
+  columnEl.appendChild(listEl);
+
+  board.appendChild(columnEl);
+
+  entry = { columnEl, headerEl, nameEl, descEl, listEl, itemNodes: new Map() };
+  columnIndex.set(source, entry);
+  updateColumnHeader(entry, source, agent, sessionTitle);
+  return entry;
+}
+
+function updateColumnHeader(entry, source, agent, sessionTitle) {
+  clearChildren(entry.nameEl);
+  clearChildren(entry.descEl);
+  if (source === 'main') {
+    entry.nameEl.appendChild(text('Main agent'));
+    entry.descEl.appendChild(text(sessionTitle || ''));
+  } else {
+    entry.nameEl.appendChild(text(agent.agentType || 'agent'));
+    entry.descEl.appendChild(text(agent.description || ''));
+  }
+}
+
+/**
+ * Mount the session view onto `container`, returning a controller with
+ * `applyEvent(event)` (routes to model reducer + incremental DOM patch),
+ * `setTitle(title)`, and `destroy()`.
+ * @param {HTMLElement} container
+ * @returns {object}
+ */
+export function mountSessionView(container) {
+  clearChildren(container);
+
+  const header = el('div', 'session-header');
+  const backLink = el('a', 'session-back');
+  backLink.setAttribute('href', '#/');
+  backLink.appendChild(text('← sessions'));
+  const titleEl = el('span', 'session-title');
+  const statusEl = el('span', 'session-status status-connecting');
+  statusEl.appendChild(text('connecting…'));
+  header.appendChild(backLink);
+  header.appendChild(titleEl);
+  header.appendChild(statusEl);
+  container.appendChild(header);
+
+  const boardWrap = el('div', 'board-wrap');
+  const board = el('div', 'board');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'edges');
+  boardWrap.appendChild(board);
+  boardWrap.appendChild(svg);
+  container.appendChild(boardWrap);
+
+  const model = createModel();
+  const columnIndex = new Map();
+
+  let redrawScheduled = false;
+  function scheduleRedrawEdges() {
+    if (redrawScheduled) return;
+    redrawScheduled = true;
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
+    raf(() => {
+      redrawScheduled = false;
+      redrawEdges();
+    });
+  }
+
+  function redrawEdges() {
+    clearChildren(svg);
+    let boardRect;
+    try {
+      boardRect = board.getBoundingClientRect();
+    } catch {
+      return;
+    }
+    if (!boardRect || (boardRect.width === 0 && boardRect.height === 0 && boardRect.left === 0 && boardRect.top === 0)) {
+      // Headless/stub environment (or not yet laid out) -- no-op.
+      return;
+    }
+
+    for (const [source, agent] of model.agents) {
+      if (source === 'main' || !agent.parentToolUseId) continue;
+      const targetEntry = columnIndex.get(source);
+      if (!targetEntry) continue;
+
+      // Find the chip carrying this parentToolUseId across all columns.
+      let sourceChipEl = null;
+      for (const entry of columnIndex.values()) {
+        const found = entry.itemNodes.get(agent.parentToolUseId);
+        if (found) {
+          sourceChipEl = found;
+          break;
+        }
+      }
+      if (!sourceChipEl) continue;
+
+      let fromRect, toRect;
+      try {
+        fromRect = sourceChipEl.getBoundingClientRect();
+        toRect = targetEntry.headerEl.getBoundingClientRect();
+      } catch {
+        continue;
+      }
+      if (!fromRect || !toRect) continue;
+      if (fromRect.width === 0 && fromRect.height === 0 && fromRect.left === 0 && fromRect.top === 0) continue;
+
+      const x1 = fromRect.right - boardRect.left + board.scrollLeft;
+      const y1 = fromRect.top + fromRect.height / 2 - boardRect.top + board.scrollTop;
+      const x2 = toRect.left - boardRect.left + board.scrollLeft;
+      const y2 = toRect.top + toRect.height / 2 - boardRect.top + board.scrollTop;
+      const dx = Math.max(40, (x2 - x1) / 2);
+
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute(
+        'd',
+        `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+      );
+      path.setAttribute('class', 'edge-path');
+      svg.appendChild(path);
+    }
+  }
+
+  board.addEventListener('scroll', scheduleRedrawEdges);
+  let resizeHandler = null;
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    resizeHandler = scheduleRedrawEdges;
+    window.addEventListener('resize', resizeHandler);
+  }
+
+  function setTitle(title) {
+    clearChildren(titleEl);
+    titleEl.appendChild(text(title || ''));
+    const mainEntry = columnIndex.get('main');
+    if (mainEntry) updateColumnHeader(mainEntry, 'main', ensureAgent(model, 'main'), title);
+  }
+
+  function setStatus(state) {
+    statusEl.className = `session-status status-${state}`;
+    clearChildren(statusEl);
+    statusEl.appendChild(text(state === 'live' ? 'live' : 'reconnecting…'));
+  }
+
+  function handleEvent(event) {
+    const change = applyEvent(model, event);
+    if (!change) return;
+
+    if (change.kind === 'title') {
+      setTitle(change.title);
+      return;
+    }
+
+    if (change.kind === 'spawn') {
+      const agent = model.agents.get(change.source);
+      const entry = ensureColumn(columnIndex, board, change.source, agent, model.title);
+      updateColumnHeader(entry, change.source, agent, model.title);
+      scheduleRedrawEdges();
+      return;
+    }
+
+    if (change.kind === 'item') {
+      const agent = model.agents.get(change.source);
+      const entry = ensureColumn(columnIndex, board, change.source, agent, model.title);
+      const { node, chip } = buildEntryNode(change.item);
+      entry.listEl.appendChild(node);
+      if (change.item.kind === 'tool' && chip) {
+        entry.itemNodes.set(change.item.toolUseId, chip);
+      }
+      scheduleRedrawEdges();
+      return;
+    }
+
+    if (change.kind === 'patch') {
+      const entry = columnIndex.get(change.source);
+      if (!entry) return;
+      const chipEl = entry.itemNodes.get(change.item.toolUseId);
+      if (chipEl) patchToolChip(chipEl, change.item);
+      return;
+    }
+  }
+
+  function destroy() {
+    board.removeEventListener('scroll', scheduleRedrawEdges);
+    if (resizeHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', resizeHandler);
+    }
+  }
+
+  return { model, handleEvent, setTitle, setStatus, destroy, redrawEdges };
+}
+
+// ---------------------------------------------------------------------
+// App wiring: routing, picker polling, stream lifecycle.
+// ---------------------------------------------------------------------
+
+/**
+ * Wire the whole app onto the real DOM. Never called at module-evaluation
+ * time -- only from index.html's bootstrap script (or a test's own
+ * equivalent) so importing this module under Node stays side-effect-free.
+ */
+export function main() {
+  const pickerEl = document.getElementById('picker');
+  const sessionEl = document.getElementById('session');
+
+  let pickerTimer = null;
+  let currentStream = null;
+  let currentSessionController = null;
+
+  function stopPicker() {
+    if (pickerTimer !== null) {
+      clearInterval(pickerTimer);
+      pickerTimer = null;
+    }
+  }
+
+  function stopStream() {
+    if (currentStream) {
+      currentStream.close();
+      currentStream = null;
+    }
+    if (currentSessionController) {
+      currentSessionController.destroy();
+      currentSessionController = null;
+    }
+  }
+
+  async function refreshPicker() {
+    let sessions;
+    try {
+      const res = await fetch('/api/sessions');
+      sessions = await res.json();
+    } catch {
+      sessions = [];
+    }
+    renderPicker(pickerEl, sessions, (slug, sessionId) => {
+      window.location.hash = sessionHash(slug, sessionId);
+    }, Date.now());
+  }
+
+  function showPicker() {
+    stopStream();
+    sessionEl.hidden = true;
+    pickerEl.hidden = false;
+    refreshPicker();
+    if (pickerTimer === null) {
+      pickerTimer = setInterval(refreshPicker, 5000);
+    }
+  }
+
+  function showSession(slug, sessionId) {
+    stopPicker();
+    stopStream();
+    pickerEl.hidden = true;
+    sessionEl.hidden = false;
+
+    const controller = mountSessionView(sessionEl);
+    currentSessionController = controller;
+
+    const url = `/api/stream?slug=${encodeURIComponent(slug)}&session=${encodeURIComponent(sessionId)}`;
+    const source = new EventSource(url);
+    currentStream = source;
+
+    source.onopen = () => controller.setStatus('live');
+    source.onerror = () => controller.setStatus('reconnecting');
+    source.onmessage = (msg) => {
+      let event;
+      try {
+        event = JSON.parse(msg.data);
+      } catch {
+        return;
+      }
+      controller.handleEvent(event);
+    };
+  }
+
+  function route() {
+    const parsed = parseHash(window.location.hash);
+    if (parsed.name === 'session') {
+      showSession(parsed.slug, parsed.sessionId);
+    } else {
+      showPicker();
+    }
+  }
+
+  window.addEventListener('hashchange', route);
+  route();
+}

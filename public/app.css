@@ -1,0 +1,324 @@
+/* public/app.css -- single dark theme, no external fonts/assets. */
+
+:root {
+  --bg: #0e1116;
+  --panel: #161b22;
+  --panel-2: #1c2230;
+  --border: #2a3140;
+  --text: #e6edf3;
+  --text-dim: #8b98a8;
+  --accent: #5b9dff;
+  --accent-skill: #c792ea;
+  --accent-agent: #5b9dff;
+  --ok: #3fb950;
+  --error: #f85149;
+  --running: #d29922;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  font-size: 14px;
+}
+
+a {
+  color: var(--accent);
+}
+
+/* ---------------- Picker ---------------- */
+
+#picker {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 24px 16px 64px;
+}
+
+.picker-heading {
+  font-size: 20px;
+  font-weight: 600;
+  margin: 0 0 16px;
+}
+
+.picker-empty {
+  color: var(--text-dim);
+}
+
+.picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.picker-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 16px;
+  cursor: pointer;
+}
+
+.picker-row:hover,
+.picker-row:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.picker-row-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.picker-row-title {
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.picker-row-cwd {
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.picker-row-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  color: var(--text-dim);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.live-badge {
+  display: inline-block;
+  background: var(--error);
+  color: white;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+/* ---------------- Session view ---------------- */
+
+#session {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.session-header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex-shrink: 0;
+}
+
+.session-back {
+  text-decoration: none;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.session-title {
+  font-weight: 600;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-status {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.session-status.status-live {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.session-status.status-reconnecting {
+  color: var(--running);
+  border-color: var(--running);
+}
+
+.board-wrap {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+}
+
+.board {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  gap: 24px;
+  padding: 24px;
+  overflow: auto;
+}
+
+.edges {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.edge-path {
+  fill: none;
+  stroke: var(--accent-agent);
+  stroke-width: 2;
+  opacity: 0.6;
+}
+
+.agent-column {
+  flex: 0 0 320px;
+  width: 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.agent-header {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.agent-header-name {
+  font-weight: 700;
+}
+
+.agent-header-desc {
+  color: var(--text-dim);
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+.agent-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.entry {
+  margin: 0;
+}
+
+.entry-prompt {
+  background: var(--panel);
+  border-left: 3px solid var(--accent);
+  padding: 8px 10px;
+  font-style: italic;
+  color: var(--text-dim);
+  border-radius: 0 6px 6px 0;
+}
+
+.entry-assistant-text {
+  background: var(--panel);
+  padding: 8px 10px;
+  border-radius: 6px;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+
+.chip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--running);
+  flex-shrink: 0;
+}
+
+.chip.status-ok .chip-dot {
+  background: var(--ok);
+}
+
+.chip.status-error .chip-dot {
+  background: var(--error);
+}
+
+.chip.status-running .chip-dot {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.chip-label {
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.chip-summary {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.chip-skill {
+  border-color: var(--accent-skill);
+}
+
+.chip-skill .chip-label {
+  color: var(--accent-skill);
+}
+
+.chip-agent {
+  border-color: var(--accent-agent);
+}
+
+.chip-agent .chip-label {
+  color: var(--accent-agent);
+}
