@@ -126,6 +126,81 @@ test('ui-dom: session view renders two agent columns with correct chip statuses'
   }
 });
 
+test('ui-dom: clicking a tool chip opens the detail pane showing running state, then live-updates in place on tool_end', async () => {
+  const stub = installDomStub({
+    sessionsResponse: [
+      {
+        projectSlug: SLUG,
+        sessionId: SESSION_ID,
+        title: 'Fix the flaky login test',
+        cwd: '/home/user/demo',
+        mtimeMs: Date.now(),
+        sizeBytes: 512,
+        live: true,
+      },
+    ],
+  });
+
+  try {
+    setUpDocument(stub);
+    const mod = await import(`../public/app.js?t=${Date.now()}-c`);
+
+    mod.main();
+    await tick(3);
+
+    stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
+    await tick(3);
+
+    const source = StubEventSource.instances[0];
+    source.triggerOpen();
+
+    const sessionDiv = stub.document.getElementById('session');
+
+    // Feed a lone tool_start (no matching tool_end yet) so the chip is
+    // still running when clicked.
+    const toolStart = {
+      type: 'tool_start',
+      source: 'main',
+      ts: '2024-01-01T00:00:00.000Z',
+      uuid: 'uuid-assistant-x',
+      toolUseId: 'toolu_click_test',
+      name: 'Bash',
+      input: { command: 'sleep 5' },
+    };
+    source.emit(toolStart);
+
+    const chip = sessionDiv.querySelector('.chip-tool');
+    assert.ok(chip, 'expected a tool chip to have rendered');
+    assert.equal(chip.dataset.key, 'toolu_click_test');
+
+    chip.dispatchEvent('click', {});
+
+    const pane = sessionDiv.querySelector('.detail-pane');
+    assert.ok(pane, 'expected the detail pane to be present in the DOM');
+    assert.equal(pane.hidden, false, 'pane should be visible after a chip click');
+    assert.match(pane.textContent, /still running/);
+    assert.match(pane.textContent, /sleep 5/);
+
+    // Now complete the tool while the pane is open, without re-clicking.
+    const toolEnd = {
+      type: 'tool_end',
+      source: 'main',
+      ts: '2024-01-01T00:00:05.000Z',
+      toolUseId: 'toolu_click_test',
+      name: 'Bash',
+      isError: false,
+      result: 'done sleeping',
+    };
+    source.emit(toolEnd);
+
+    assert.equal(pane.hidden, false, 'pane should remain open across the live update');
+    assert.doesNotMatch(pane.textContent, /still running/, 'pane must no longer show the running placeholder');
+    assert.match(pane.textContent, /done sleeping/, 'pane must show the live-updated result without a re-click');
+  } finally {
+    stub.restore();
+  }
+});
+
 test('ui-dom: navigating picker -> session -> picker clears every interval and closes every stream', async () => {
   const stub = installDomStub({
     sessionsResponse: [

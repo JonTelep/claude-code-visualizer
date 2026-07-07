@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 
 import { startServer } from '../server.js';
 import { parseLine, SessionGraph } from '../lib/parser.js';
-import { applyEvent, createModel, summarizeInput } from '../public/app.js';
+import { applyEvent, createModel, summarizeInput, getDetail, formatForDisplay } from '../public/app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_PROJECTS_DIR = path.join(__dirname, 'fixtures', 'sample-project');
@@ -183,4 +183,126 @@ test('summarizeInput: unknown tool -> first 80 chars of JSON.stringify', () => {
   const result = summarizeInput('SomeUnknownTool', input);
   assert.equal(result, json.slice(0, 80));
   assert.equal(result.length, 80);
+});
+
+// ---------------------------------------------------------------------
+// getDetail: the pure detail-pane selection helper.
+// ---------------------------------------------------------------------
+
+test('getDetail: a tool key returns full untruncated input and result from the model', () => {
+  const model = createModel();
+  const bigCommand = 'echo '.repeat(1000);
+  const bigResult = 'y'.repeat(50000);
+  applyEvent(model, { type: 'tool_start', source: 'main', ts: 't1', toolUseId: 'tool-1', name: 'Bash', input: { command: bigCommand } });
+  applyEvent(model, { type: 'tool_end', source: 'main', ts: 't2', toolUseId: 'tool-1', name: 'Bash', isError: false, result: bigResult });
+
+  const detail = getDetail(model, 'tool-1');
+  assert.equal(detail.kind, 'tool');
+  assert.equal(detail.item.input.command, bigCommand);
+  assert.equal(detail.item.result, bigResult);
+  assert.equal(detail.item.status, 'ok');
+});
+
+test('getDetail: a running tool key signals the running state, not a thrown error or a faked result', () => {
+  const model = createModel();
+  applyEvent(model, { type: 'tool_start', source: 'main', ts: 't1', toolUseId: 'tool-running', name: 'Bash', input: { command: 'sleep 5' } });
+
+  const detail = getDetail(model, 'tool-running');
+  assert.equal(detail.kind, 'tool');
+  assert.equal(detail.item.status, 'running');
+  assert.equal(detail.item.result, null);
+});
+
+test('getDetail: an agentId key resolves the spawn prompt via the main-items-only join, with a decoy proving the scope', () => {
+  const model = createModel();
+
+  // Main spawns agent-A via a tool_use whose input.prompt is the real one.
+  applyEvent(model, {
+    type: 'tool_start',
+    source: 'main',
+    ts: 't1',
+    toolUseId: 'toolu_parent_A',
+    name: 'Agent',
+    input: { description: 'do thing A', prompt: 'REAL PROMPT FOR AGENT A' },
+  });
+  applyEvent(model, { type: 'agent_spawn', source: 'main', agentId: 'agent-A', agentType: 'general-purpose', description: 'do thing A', parentToolUseId: 'toolu_parent_A' });
+
+  // Decoy: a second subagent whose own items contain a tool item with the
+  // *same* toolUseId as agent-A's parentToolUseId, but a different prompt.
+  // If the join incorrectly searched all agents (not just main), it would
+  // find this decoy and return the wrong prompt.
+  applyEvent(model, { type: 'agent_spawn', source: 'main', agentId: 'agent-B', agentType: 'general-purpose', description: 'do thing B', parentToolUseId: 'toolu_parent_B' });
+  applyEvent(model, {
+    type: 'tool_start',
+    source: 'agent-B',
+    ts: 't2',
+    toolUseId: 'toolu_parent_A', // colliding id, deliberately
+    name: 'Bash',
+    input: { command: 'irrelevant', prompt: 'DECOY PROMPT -- SHOULD NOT WIN' },
+  });
+
+  const detail = getDetail(model, 'agent-A');
+  assert.equal(detail.kind, 'agent');
+  assert.equal(detail.spawnPrompt, 'REAL PROMPT FOR AGENT A');
+});
+
+test('getDetail: agent with no matching parent tool item in main -> spawnPrompt null (pane shows "spawn prompt unavailable")', () => {
+  const model = createModel();
+  applyEvent(model, { type: 'agent_spawn', source: 'main', agentId: 'agent-orphan', agentType: 'general-purpose', description: 'orphan', parentToolUseId: 'toolu_missing' });
+
+  const detail = getDetail(model, 'agent-orphan');
+  assert.equal(detail.kind, 'agent');
+  assert.equal(detail.spawnPrompt, null);
+});
+
+test('getDetail: a prompt uuid key returns its full untruncated text', () => {
+  const model = createModel();
+  const longText = 'p'.repeat(10000);
+  applyEvent(model, { type: 'prompt', source: 'main', ts: 't1', uuid: 'uuid-prompt-1', text: longText });
+
+  const detail = getDetail(model, 'uuid-prompt-1');
+  assert.equal(detail.kind, 'prompt');
+  assert.equal(detail.item.text, longText);
+});
+
+test('getDetail: an assistant_text uuid key returns its full untruncated text', () => {
+  const model = createModel();
+  const longText = 'a'.repeat(10000);
+  applyEvent(model, { type: 'assistant_text', source: 'main', ts: 't1', uuid: 'uuid-assistant-1', text: longText });
+
+  const detail = getDetail(model, 'uuid-assistant-1');
+  assert.equal(detail.kind, 'assistant_text');
+  assert.equal(detail.item.text, longText);
+});
+
+test('getDetail: an unknown key returns null rather than throwing', () => {
+  const model = createModel();
+  applyEvent(model, { type: 'prompt', source: 'main', ts: 't1', uuid: 'uuid-1', text: 'hi' });
+  assert.equal(getDetail(model, 'nonexistent-key'), null);
+  assert.equal(getDetail(model, null), null);
+  assert.equal(getDetail(createModel(), 'anything'), null);
+});
+
+// ---------------------------------------------------------------------
+// formatForDisplay: the pane's display-only truncation helper.
+// ---------------------------------------------------------------------
+
+test('formatForDisplay: truncates to 100,000 chars with a notice, while the model keeps all 200,000', () => {
+  const model = createModel();
+  const huge = 'z'.repeat(200000);
+  applyEvent(model, { type: 'tool_start', source: 'main', ts: 't1', toolUseId: 'huge-tool', name: 'Bash', input: { command: 'x' } });
+  applyEvent(model, { type: 'tool_end', source: 'main', ts: 't2', toolUseId: 'huge-tool', name: 'Bash', isError: false, result: huge });
+
+  const detail = getDetail(model, 'huge-tool');
+  assert.equal(detail.item.result.length, 200000, 'model must retain the full string');
+
+  const displayed = formatForDisplay(detail.item.result);
+  assert.ok(displayed.length < 200000, 'display output must be shorter than the raw string');
+  assert.match(displayed, /^z+/);
+  assert.match(displayed, /… truncated for display \(100000 of 200000 chars\)$/);
+});
+
+test('formatForDisplay: strings at or under the limit pass through unchanged', () => {
+  const short = 'hello world';
+  assert.equal(formatForDisplay(short), short);
 });

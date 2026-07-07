@@ -119,6 +119,7 @@ export function applyEvent(model, event) {
         input: event.input,
         status: 'running',
         result: null,
+        ts: event.ts,
       };
       agent.items.push(item);
       agent._toolIndex.set(event.toolUseId, item);
@@ -143,6 +144,7 @@ export function applyEvent(model, event) {
         input: undefined,
         status: event.isError ? 'error' : 'ok',
         result: event.result,
+        ts: event.ts,
       };
       agent.items.push(item);
       agent._toolIndex.set(event.toolUseId, item);
@@ -228,6 +230,104 @@ export function parseHash(hash) {
  */
 export function sessionHash(slug, sessionId) {
   return `#/s/${encodeURIComponent(slug)}/${encodeURIComponent(sessionId)}`;
+}
+
+// ---------------------------------------------------------------------
+// Pure: detail-pane selection helpers
+// ---------------------------------------------------------------------
+
+/**
+ * Look up an item (or agent) by its stable key, per the key scheme:
+ * a tool chip's key is its toolUseId, an agent header's key is its
+ * agentId, and a prompt/assistant_text item's key is its uuid. Pure --
+ * takes only the model and a key, returns a plain descriptor or null.
+ * Never throws on an unknown key.
+ * @param {object} model
+ * @param {string} key
+ * @returns {null|{kind:'tool', item:object, source:string}|{kind:'agent', agent:object, spawnPrompt:string|null}|{kind:'prompt'|'assistant_text', item:object}}
+ */
+export function getDetail(model, key) {
+  if (model == null || key == null) return null;
+
+  // Tool chip: toolUseId is unique across the whole session, so scan every
+  // agent's O(1) tool index rather than requiring the caller to know which
+  // column a chip lives in.
+  for (const agent of model.agents.values()) {
+    const toolItem = agent._toolIndex.get(key);
+    if (toolItem) {
+      return { kind: 'tool', item: toolItem, source: agent.agentId };
+    }
+  }
+
+  // Agent header: model.agents is keyed by source, which equals agentId
+  // for every agent (including 'main').
+  if (model.agents.has(key)) {
+    const agent = model.agents.get(key);
+    return { kind: 'agent', agent, spawnPrompt: resolveSpawnPrompt(model, agent) };
+  }
+
+  // Prompt / assistant_text entries, addressed by uuid.
+  for (const agent of model.agents.values()) {
+    for (const item of agent.items) {
+      if ((item.kind === 'prompt' || item.kind === 'assistant_text') && item.uuid === key) {
+        return { kind: item.kind, item };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Resolve an agent's spawn prompt: the `input.prompt` of the parent Agent
+ * tool chip. `agent_spawn.source` is always `'main'` in the frozen event
+ * vocabulary, so the spawning chip can only ever live in main's items --
+ * deliberately searching only there (not every agent's items) so a subagent
+ * that happens to reuse the same toolUseId internally cannot mask a join
+ * bug.
+ * @param {object} model
+ * @param {object} agent
+ * @returns {string|null}
+ */
+function resolveSpawnPrompt(model, agent) {
+  if (!agent || !agent.parentToolUseId) return null;
+  const main = model.agents.get('main');
+  if (!main) return null;
+  const toolItem = main._toolIndex.get(agent.parentToolUseId);
+  if (!toolItem || !toolItem.input || typeof toolItem.input.prompt !== 'string') return null;
+  return toolItem.input.prompt;
+}
+
+const DISPLAY_TRUNCATE_LIMIT = 100000;
+
+/**
+ * Format a raw transcript string for display in the detail pane: renders
+ * at most the first 100,000 characters and appends a plain-text truncation
+ * notice. Pure formatting only -- the model itself always keeps the full
+ * string; this is strictly a display decision.
+ * @param {string} str
+ * @returns {string}
+ */
+export function formatForDisplay(str) {
+  if (typeof str !== 'string') return '';
+  if (str.length <= DISPLAY_TRUNCATE_LIMIT) return str;
+  const shown = str.slice(0, DISPLAY_TRUNCATE_LIMIT);
+  return `${shown}\n… truncated for display (${DISPLAY_TRUNCATE_LIMIT} of ${str.length} chars)`;
+}
+
+/**
+ * Pretty-print a tool `input` object for the pane's Input section, never
+ * throwing on cyclic/unserializable values.
+ * @param {*} value
+ * @returns {string}
+ */
+function safeStringifyPretty(value) {
+  try {
+    const json = JSON.stringify(value, null, 2);
+    return typeof json === 'string' ? json : String(value);
+  } catch {
+    return String(value);
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -326,9 +426,11 @@ function toolAccent(name) {
   return TOOL_ACCENTS[name] || null;
 }
 
-function buildToolChip(item) {
+function buildToolChip(item, onSelect) {
   const chip = el('div', `chip chip-tool status-${item.status}`);
-  chip.dataset.toolUseId = item.toolUseId == null ? '' : String(item.toolUseId);
+  const key = item.toolUseId == null ? '' : String(item.toolUseId);
+  chip.dataset.toolUseId = key;
+  chip.dataset.key = key;
 
   const accent = toolAccent(item.name);
   if (accent) chip.classList.add(accent.className);
@@ -345,6 +447,10 @@ function buildToolChip(item) {
   summary.appendChild(text(summarizeInput(item.name, item.input)));
   chip.appendChild(summary);
 
+  if (typeof onSelect === 'function') {
+    chip.addEventListener('click', () => onSelect(item.toolUseId));
+  }
+
   return chip;
 }
 
@@ -359,22 +465,29 @@ function patchToolChip(chip, item) {
  * chip element itself (distinct from the wrapper) so callers can index it
  * for later status patches and edge-drawing without a querySelector.
  * @param {object} item
+ * @param {(key:string) => void} [onSelect] called with the item's stable key on click
  * @returns {{node: Node, chip: Node|null}}
  */
-function buildEntryNode(item) {
+function buildEntryNode(item, onSelect) {
   if (item.kind === 'prompt') {
     const block = el('blockquote', 'entry entry-prompt');
+    const key = item.uuid == null ? '' : String(item.uuid);
+    block.dataset.key = key;
     block.appendChild(text(item.text));
+    if (typeof onSelect === 'function') block.addEventListener('click', () => onSelect(item.uuid));
     return { node: block, chip: null };
   }
   if (item.kind === 'assistant_text') {
     const p = el('p', 'entry entry-assistant-text');
+    const key = item.uuid == null ? '' : String(item.uuid);
+    p.dataset.key = key;
     p.appendChild(text(item.text));
+    if (typeof onSelect === 'function') p.addEventListener('click', () => onSelect(item.uuid));
     return { node: p, chip: null };
   }
   // tool
   const wrap = el('div', 'entry entry-tool');
-  const chip = buildToolChip(item);
+  const chip = buildToolChip(item, onSelect);
   wrap.appendChild(chip);
   return { node: wrap, chip };
 }
@@ -386,9 +499,10 @@ function buildEntryNode(item) {
  * @param {string} source
  * @param {object} agent
  * @param {string|null} sessionTitle
+ * @param {(key:string) => void} [onSelect] called with the agent's key on header click
  * @returns {object}
  */
-function ensureColumn(columnIndex, board, source, agent, sessionTitle) {
+function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect) {
   let entry = columnIndex.get(source);
   if (entry) return entry;
 
@@ -396,11 +510,16 @@ function ensureColumn(columnIndex, board, source, agent, sessionTitle) {
   columnEl.dataset.source = source;
 
   const headerEl = el('div', 'agent-header');
+  headerEl.dataset.key = source;
   const nameEl = el('div', 'agent-header-name');
   const descEl = el('div', 'agent-header-desc');
   headerEl.appendChild(nameEl);
   headerEl.appendChild(descEl);
   columnEl.appendChild(headerEl);
+
+  if (typeof onSelect === 'function') {
+    headerEl.addEventListener('click', () => onSelect(source));
+  }
 
   const listEl = el('div', 'agent-items');
   columnEl.appendChild(listEl);
@@ -455,8 +574,28 @@ export function mountSessionView(container) {
   boardWrap.appendChild(svg);
   container.appendChild(boardWrap);
 
+  // Detail pane: exactly one instance, shown/hidden, never rebuilt per
+  // click. Fixed-position (see app.css), so where it lives in the DOM
+  // tree doesn't affect layout of the board behind it.
+  const pane = el('div', 'detail-pane');
+  pane.hidden = true;
+  const paneHeader = el('div', 'detail-pane-header');
+  const paneTitle = el('div', 'detail-pane-title');
+  const paneClose = document.createElement('button');
+  paneClose.type = 'button';
+  paneClose.className = 'detail-pane-close';
+  paneClose.setAttribute('aria-label', 'Close');
+  paneClose.appendChild(text('×'));
+  paneHeader.appendChild(paneTitle);
+  paneHeader.appendChild(paneClose);
+  const paneBody = el('div', 'detail-pane-body');
+  pane.appendChild(paneHeader);
+  pane.appendChild(paneBody);
+  container.appendChild(pane);
+
   const model = createModel();
   const columnIndex = new Map();
+  let selectedKey = null;
 
   let redrawScheduled = false;
   function scheduleRedrawEdges() {
@@ -531,6 +670,114 @@ export function mountSessionView(container) {
     window.addEventListener('resize', resizeHandler);
   }
 
+  // ---------------- Detail pane ----------------
+
+  function buildSection(labelText, bodyText, extraClass) {
+    const section = el('div', `detail-section${extraClass ? ` ${extraClass}` : ''}`);
+    const label = el('div', 'detail-section-label');
+    label.appendChild(text(labelText));
+    const pre = el('pre', 'detail-pre');
+    pre.appendChild(text(formatForDisplay(bodyText)));
+    section.appendChild(label);
+    section.appendChild(pre);
+    return section;
+  }
+
+  function renderToolDetail(detail) {
+    const item = detail.item;
+    clearChildren(paneTitle);
+    paneTitle.appendChild(text(item.name == null ? '(unknown tool)' : item.name));
+
+    const meta = el('div', 'detail-meta');
+    meta.appendChild(text(`status: ${item.status}`));
+    if (item.ts) {
+      const tsSpan = el('span', 'detail-meta-ts');
+      tsSpan.appendChild(text(` · ${item.ts}`));
+      meta.appendChild(tsSpan);
+    }
+    paneBody.appendChild(meta);
+
+    paneBody.appendChild(buildSection('Input', safeStringifyPretty(item.input)));
+
+    if (item.status === 'running') {
+      const running = el('div', 'detail-section');
+      const label = el('div', 'detail-section-label');
+      label.appendChild(text(item.status === 'error' ? 'error output' : 'Output'));
+      const stillRunning = el('div', 'detail-still-running');
+      stillRunning.appendChild(text('still running…'));
+      running.appendChild(label);
+      running.appendChild(stillRunning);
+      paneBody.appendChild(running);
+    } else {
+      const isError = item.status === 'error';
+      paneBody.appendChild(
+        buildSection(isError ? 'error output' : 'Output', item.result == null ? '' : String(item.result), isError ? 'detail-error' : '')
+      );
+    }
+  }
+
+  function renderAgentDetail(detail) {
+    const agent = detail.agent;
+    clearChildren(paneTitle);
+    paneTitle.appendChild(text(agent.agentType || agent.agentId || 'agent'));
+
+    const meta = el('div', 'detail-meta');
+    meta.appendChild(text(`agentId: ${agent.agentId == null ? '' : agent.agentId}`));
+    paneBody.appendChild(meta);
+
+    paneBody.appendChild(buildSection('Description', agent.description || ''));
+    paneBody.appendChild(buildSection('parentToolUseId', agent.parentToolUseId || ''));
+    paneBody.appendChild(
+      buildSection('Spawn prompt', detail.spawnPrompt == null ? 'spawn prompt unavailable' : detail.spawnPrompt)
+    );
+  }
+
+  function renderTextDetail(detail) {
+    const item = detail.item;
+    clearChildren(paneTitle);
+    paneTitle.appendChild(text(item.kind === 'prompt' ? 'Prompt' : 'Assistant text'));
+    paneBody.appendChild(buildSection('Text', item.text || ''));
+  }
+
+  function renderPane() {
+    clearChildren(paneBody);
+    if (selectedKey == null) return;
+    const detail = getDetail(model, selectedKey);
+    if (!detail) {
+      clearChildren(paneTitle);
+      paneTitle.appendChild(text('Not found'));
+      return;
+    }
+    if (detail.kind === 'tool') {
+      renderToolDetail(detail);
+    } else if (detail.kind === 'agent') {
+      renderAgentDetail(detail);
+    } else {
+      renderTextDetail(detail);
+    }
+  }
+
+  function openPane(key) {
+    selectedKey = key;
+    renderPane();
+    pane.hidden = false;
+  }
+
+  function closePane() {
+    selectedKey = null;
+    pane.hidden = true;
+  }
+
+  paneClose.addEventListener('click', closePane);
+
+  let keydownHandler = null;
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    keydownHandler = (ev) => {
+      if (ev && ev.key === 'Escape') closePane();
+    };
+    window.addEventListener('keydown', keydownHandler);
+  }
+
   function setTitle(title) {
     clearChildren(titleEl);
     titleEl.appendChild(text(title || ''));
@@ -555,7 +802,7 @@ export function mountSessionView(container) {
 
     if (change.kind === 'spawn') {
       const agent = model.agents.get(change.source);
-      const entry = ensureColumn(columnIndex, board, change.source, agent, model.title);
+      const entry = ensureColumn(columnIndex, board, change.source, agent, model.title, openPane);
       updateColumnHeader(entry, change.source, agent, model.title);
       scheduleRedrawEdges();
       return;
@@ -563,8 +810,8 @@ export function mountSessionView(container) {
 
     if (change.kind === 'item') {
       const agent = model.agents.get(change.source);
-      const entry = ensureColumn(columnIndex, board, change.source, agent, model.title);
-      const { node, chip } = buildEntryNode(change.item);
+      const entry = ensureColumn(columnIndex, board, change.source, agent, model.title, openPane);
+      const { node, chip } = buildEntryNode(change.item, openPane);
       entry.listEl.appendChild(node);
       if (change.item.kind === 'tool' && chip) {
         entry.itemNodes.set(change.item.toolUseId, chip);
@@ -575,9 +822,15 @@ export function mountSessionView(container) {
 
     if (change.kind === 'patch') {
       const entry = columnIndex.get(change.source);
-      if (!entry) return;
-      const chipEl = entry.itemNodes.get(change.item.toolUseId);
-      if (chipEl) patchToolChip(chipEl, change.item);
+      if (entry) {
+        const chipEl = entry.itemNodes.get(change.item.toolUseId);
+        if (chipEl) patchToolChip(chipEl, change.item);
+      }
+      // Live-update the open pane in place if it's showing this exact
+      // tool -- driven by the same event-apply path, not a timer.
+      if (!pane.hidden && selectedKey === change.item.toolUseId) {
+        renderPane();
+      }
       return;
     }
   }
@@ -586,6 +839,9 @@ export function mountSessionView(container) {
     board.removeEventListener('scroll', scheduleRedrawEdges);
     if (resizeHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('resize', resizeHandler);
+    }
+    if (keydownHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('keydown', keydownHandler);
     }
   }
 
