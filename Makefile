@@ -3,7 +3,7 @@
 
 PORT ?= 3000
 
-.PHONY: start ensure test check clean
+.PHONY: start ensure install-autostart uninstall-autostart test check clean
 
 ## start: run the visualizer server (http://localhost:$(PORT))
 start:
@@ -13,7 +13,15 @@ start:
 ensure:
 	node scripts/ensure-server.js
 
-## test: run the full test suite (81 tests; must exit cleanly, no leaked handles)
+## install-autostart: register a SessionStart hook that runs ensure-server.js
+install-autostart:
+	node scripts/install-autostart.js
+
+## uninstall-autostart: remove the SessionStart hook registered above
+uninstall-autostart:
+	node scripts/install-autostart.js --uninstall
+
+## test: run the full test suite (89 tests; must exit cleanly, no leaked handles)
 test:
 	timeout 60 node --test
 
