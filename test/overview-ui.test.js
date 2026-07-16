@@ -13,6 +13,11 @@ import {
   liveSessionCount,
   runningAgentCount,
   skillCountsSorted,
+  dateGroupLabel,
+  groupSessionsByDate,
+  runningSubagentTree,
+  createModel,
+  applyEvent,
 } from '../public/app.js';
 
 const SLUG = '-home-user-demo';
@@ -188,6 +193,72 @@ test('overview-ui: liveSessionCount on a mixed snapshot', () => {
   assert.equal(liveSessionCount(model), 2);
 });
 
+test('overview-ui: dateGroupLabel yields Today/Yesterday/short date/dated-with-year', () => {
+  // Fixed local reference: noon on 2026-07-16.
+  const now = new Date(2026, 6, 16, 12, 0, 0).getTime();
+
+  assert.equal(dateGroupLabel(new Date(2026, 6, 16, 3, 0, 0).getTime(), now), 'Today');
+  assert.equal(dateGroupLabel(new Date(2026, 6, 15, 23, 59, 0).getTime(), now), 'Yesterday');
+  assert.equal(dateGroupLabel(new Date(2026, 6, 3, 9, 0, 0).getTime(), now), 'Jul 3');
+  assert.equal(dateGroupLabel(new Date(2025, 11, 31, 9, 0, 0).getTime(), now), 'Dec 31, 2025');
+});
+
+test('overview-ui: groupSessionsByDate sorts newest-first and buckets by local calendar day', () => {
+  const now = new Date(2026, 6, 16, 12, 0, 0).getTime();
+
+  function s(id, ms) {
+    return { projectSlug: SLUG, sessionId: id, title: id, cwd: '/x', mtimeMs: ms, sizeBytes: 1, live: false };
+  }
+
+  const todayEarly = s('today-early', new Date(2026, 6, 16, 8, 0, 0).getTime());
+  const todayLate = s('today-late', new Date(2026, 6, 16, 11, 0, 0).getTime());
+  const yesterday = s('yesterday', new Date(2026, 6, 15, 20, 0, 0).getTime());
+  const older = s('older', new Date(2026, 6, 3, 9, 0, 0).getTime());
+
+  // Deliberately unsorted input.
+  const groups = groupSessionsByDate([older, todayEarly, yesterday, todayLate], now);
+
+  assert.deepEqual(
+    groups.map((g) => [g.label, g.sessions.map((x) => x.sessionId)]),
+    [
+      ['Today', ['today-late', 'today-early']],
+      ['Yesterday', ['yesterday']],
+      ['Jul 3', ['older']],
+    ]
+  );
+
+  assert.deepEqual(groupSessionsByDate([], now), [], 'empty input yields no groups');
+});
+
+test('overview-ui: runningSubagentTree nests sub-subagents under their caller and drops completed spawns', () => {
+  const model = createModel();
+  const ts = '2024-01-01T00:00:00.000Z';
+
+  // main spawns two subagents; the first spawns a sub-subagent of its own.
+  applyEvent(model, { type: 'tool_start', source: 'main', ts, toolUseId: 'spawn_a', name: 'Agent', input: {} });
+  applyEvent(model, { type: 'agent_spawn', agentId: 'agent-a', agentType: 'Explore', description: 'look around', parentToolUseId: 'spawn_a' });
+
+  applyEvent(model, { type: 'tool_start', source: 'agent-a', ts, toolUseId: 'spawn_a2', name: 'Agent', input: {} });
+  applyEvent(model, { type: 'agent_spawn', agentId: 'agent-a2', agentType: 'Plan', description: 'plan it', parentToolUseId: 'spawn_a2' });
+
+  // Second main spawn already completed -> must not appear.
+  applyEvent(model, { type: 'tool_start', source: 'main', ts, toolUseId: 'spawn_b', name: 'Agent', input: {} });
+  applyEvent(model, { type: 'agent_spawn', agentId: 'agent-b', agentType: 'claude', description: 'done already', parentToolUseId: 'spawn_b' });
+  applyEvent(model, { type: 'tool_end', source: 'main', ts, toolUseId: 'spawn_b', name: 'Agent', isError: false, result: 'ok' });
+
+  assert.deepEqual(runningSubagentTree(model), [
+    {
+      source: 'agent-a',
+      agentType: 'Explore',
+      description: 'look around',
+      children: [{ source: 'agent-a2', agentType: 'Plan', description: 'plan it', children: [] }],
+    },
+  ]);
+
+  assert.deepEqual(runningSubagentTree(null), [], 'a missing session model yields an empty forest');
+  assert.deepEqual(runningSubagentTree(createModel()), [], 'an empty session model yields an empty forest');
+});
+
 test('overview-ui: skillCountsSorted orders by count desc, then name asc on ties', () => {
   const model = createOverviewModel();
 
@@ -204,5 +275,30 @@ test('overview-ui: skillCountsSorted orders by count desc, then name asc on ties
     ['dataviz', 2],
     ['alpha', 1],
     ['zeta', 1],
+  ]);
+});
+
+test('overview-ui: skillCountsSorted merges availableSkills as zero-count rows, used skills unaffected', () => {
+  const model = createOverviewModel();
+
+  applyOverviewEvent(
+    model,
+    sessionEvent(SLUG, SESSION_A, {
+      type: 'tool_start',
+      source: 'main',
+      ts: '2024-01-01T00:00:00.000Z',
+      toolUseId: 't1',
+      name: 'Skill',
+      input: { skill: 'dataviz' },
+    })
+  );
+
+  // 'dataviz' is both installed and used: the used count must win, not 0.
+  model.availableSkills = ['verify', 'dataviz', 'alpha'];
+
+  assert.deepEqual(skillCountsSorted(model), [
+    ['dataviz', 1],
+    ['alpha', 0],
+    ['verify', 0],
   ]);
 });

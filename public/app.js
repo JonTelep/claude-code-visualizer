@@ -393,7 +393,7 @@ function safeStringifyPretty(value) {
 
 /**
  * Create a fresh overview-dashboard model.
- * @returns {{sessions: Array<object>, sessionModels: Map<string, object>, lastTool: Map<string, object>, skillCounts: Map<string, number>}}
+ * @returns {{sessions: Array<object>, sessionModels: Map<string, object>, lastTool: Map<string, object>, skillCounts: Map<string, number>, availableSkills: string[]}}
  */
 export function createOverviewModel() {
   return {
@@ -401,6 +401,9 @@ export function createOverviewModel() {
     sessionModels: new Map(),
     lastTool: new Map(),
     skillCounts: new Map(),
+    // Installed-skill names from GET /api/skills, loaded once per overview
+    // mount; merged into the sidebar as zero-count rows until used.
+    availableSkills: [],
   };
 }
 
@@ -492,12 +495,20 @@ export function runningAgentCount(model) {
 
 /**
  * Skill usage counts as [name, count] pairs, sorted count-descending then
- * name-ascending for deterministic sidebar order.
+ * name-ascending for deterministic sidebar order. Installed-but-unused
+ * skills (model.availableSkills) are merged in at count 0, so the sidebar
+ * shows everything available, not just what has run.
  * @param {object} model
  * @returns {Array<[string, number]>}
  */
 export function skillCountsSorted(model) {
-  const pairs = Array.from(model.skillCounts.entries());
+  const counts = new Map(model.skillCounts);
+  if (Array.isArray(model.availableSkills)) {
+    for (const name of model.availableSkills) {
+      if (typeof name === 'string' && name !== '' && !counts.has(name)) counts.set(name, 0);
+    }
+  }
+  const pairs = Array.from(counts.entries());
   pairs.sort((a, b) => {
     if (b[1] !== a[1]) return b[1] - a[1];
     if (a[0] < b[0]) return -1;
@@ -505,6 +516,109 @@ export function skillCountsSorted(model) {
     return 0;
   });
   return pairs;
+}
+
+/**
+ * Compute the tree of currently-running subagents for one session model.
+ * A subagent is "running" when its spawning tool chip (parentToolUseId,
+ * looked up across every agent's tool index) still has status 'running'.
+ * Children hang off whichever agent owns that spawning chip, so a
+ * sub-subagent nests under the subagent that called it, not under main.
+ * Returns a forest rooted at main's direct children:
+ * [{source, agentType, description, children: [...]}].
+ * @param {object|null|undefined} sessionModel a Phase 1 session model
+ * @returns {Array<object>}
+ */
+export function runningSubagentTree(sessionModel) {
+  if (!sessionModel || !sessionModel.agents) return [];
+
+  // toolUseId -> owning agent source, across all agents.
+  const chipOwner = new Map();
+  for (const [source, agent] of sessionModel.agents) {
+    for (const toolUseId of agent._toolIndex.keys()) chipOwner.set(toolUseId, source);
+  }
+
+  // caller source -> [running subagent sources], in agent-map insertion order.
+  const childrenOf = new Map();
+  for (const [source, agent] of sessionModel.agents) {
+    if (source === 'main' || !agent.parentToolUseId) continue;
+    const owner = chipOwner.get(agent.parentToolUseId);
+    if (owner == null) continue;
+    const chip = sessionModel.agents.get(owner)._toolIndex.get(agent.parentToolUseId);
+    if (!chip || chip.status !== 'running') continue;
+    let list = childrenOf.get(owner);
+    if (!list) {
+      list = [];
+      childrenOf.set(owner, list);
+    }
+    list.push(source);
+  }
+
+  const visited = new Set();
+  function build(source) {
+    const nodes = [];
+    for (const child of childrenOf.get(source) || []) {
+      if (visited.has(child)) continue;
+      visited.add(child);
+      const agent = sessionModel.agents.get(child);
+      nodes.push({
+        source: child,
+        agentType: (agent && agent.agentType) || 'agent',
+        description: (agent && agent.description) || '',
+        children: build(child),
+      });
+    }
+    return nodes;
+  }
+  return build('main');
+}
+
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function sameLocalDay(a, b) {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+/**
+ * Human date-group label for a timestamp, relative to `nowMs`: 'Today',
+ * 'Yesterday', 'Jul 14' (same year), or 'Jul 14, 2025' (other years).
+ * Local time, hand-rolled, no date library.
+ * @param {number} mtimeMs
+ * @param {number} nowMs
+ * @returns {string}
+ */
+export function dateGroupLabel(mtimeMs, nowMs) {
+  const d = new Date(mtimeMs);
+  const now = new Date(nowMs);
+  if (sameLocalDay(d, now)) return 'Today';
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameLocalDay(d, yesterday)) return 'Yesterday';
+  const base = `${MONTH_NAMES[d.getMonth()]} ${d.getDate()}`;
+  return d.getFullYear() === now.getFullYear() ? base : `${base}, ${d.getFullYear()}`;
+}
+
+/**
+ * Group sessions into date buckets for the history list: sorted newest
+ * first, then bucketed by local calendar day. Returns
+ * [{label, sessions:[...]}] with groups in newest-day-first order.
+ * @param {Array<object>} sessions
+ * @param {number} nowMs
+ * @returns {Array<{label: string, sessions: Array<object>}>}
+ */
+export function groupSessionsByDate(sessions, nowMs) {
+  const sorted = (Array.isArray(sessions) ? sessions.slice() : []).sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0));
+  const groups = [];
+  let current = null;
+  for (const session of sorted) {
+    const d = new Date(session.mtimeMs || 0);
+    const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+    if (!current || current.dayKey !== dayKey) {
+      current = { dayKey, label: dateGroupLabel(session.mtimeMs || 0, nowMs), sessions: [] };
+      groups.push(current);
+    }
+    current.sessions.push(session);
+  }
+  return groups.map(({ label, sessions: grouped }) => ({ label, sessions: grouped }));
 }
 
 // ---------------------------------------------------------------------
@@ -688,6 +802,28 @@ function buildStatTile(value, label) {
   return tile;
 }
 
+function buildSubagentList(nodes, nested) {
+  const wrap = el('div', `card-subagent-list${nested ? ' card-subagent-children' : ''}`);
+  for (const node of nodes) {
+    const row = el('div', 'card-subagent');
+    const dot = el('span', 'agent-dot agent-dot-running');
+    row.appendChild(dot);
+    const typeEl = el('span', 'card-subagent-type');
+    typeEl.appendChild(text(node.agentType));
+    row.appendChild(typeEl);
+    if (node.description) {
+      const descEl = el('span', 'card-subagent-desc');
+      descEl.appendChild(text(node.description));
+      row.appendChild(descEl);
+    }
+    wrap.appendChild(row);
+    if (node.children.length > 0) {
+      wrap.appendChild(buildSubagentList(node.children, true));
+    }
+  }
+  return wrap;
+}
+
 function buildSessionCard(session, model, onSelect, nowMs) {
   const card = el('div', 'session-card');
   card.setAttribute('role', 'button');
@@ -741,6 +877,12 @@ function buildSessionCard(session, model, onSelect, nowMs) {
 
         card.appendChild(activity);
       }
+
+      // Running subagents nest directly under whoever called them.
+      const subagents = runningSubagentTree(sessionModel);
+      if (subagents.length > 0) {
+        card.appendChild(buildSubagentList(subagents, false));
+      }
     }
   }
 
@@ -756,9 +898,61 @@ function buildSessionCard(session, model, onSelect, nowMs) {
   return card;
 }
 
+function buildHistoryEntry(session, onSelect, nowMs) {
+  const entry = el('div', 'history-entry');
+  entry.setAttribute('role', 'button');
+  entry.setAttribute('tabindex', '0');
+
+  const titleEl = el('div', 'history-entry-title');
+  titleEl.appendChild(text(session.title));
+  entry.appendChild(titleEl);
+
+  const metaEl = el('div', 'history-entry-meta');
+  metaEl.appendChild(text(`${relativeTime(session.mtimeMs, nowMs)} · ${session.cwd}`));
+  entry.appendChild(metaEl);
+
+  const activate = () => onSelect(session.projectSlug, session.sessionId);
+  entry.addEventListener('click', activate);
+  entry.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      activate();
+    }
+  });
+
+  return entry;
+}
+
+function buildHistoryPanel(sessions, onSelect, nowMs) {
+  const panel = el('div', 'overview-history');
+  const heading = el('h2', 'overview-sidebar-heading');
+  heading.appendChild(text('History'));
+  panel.appendChild(heading);
+
+  if (sessions.length === 0) {
+    const empty = el('p', 'picker-empty');
+    empty.appendChild(text('No history.'));
+    panel.appendChild(empty);
+    return panel;
+  }
+
+  for (const group of groupSessionsByDate(sessions, nowMs)) {
+    const groupEl = el('div', 'history-group');
+    const label = el('div', 'history-group-label');
+    label.appendChild(text(group.label));
+    groupEl.appendChild(label);
+    for (const session of group.sessions) {
+      groupEl.appendChild(buildHistoryEntry(session, onSelect, nowMs));
+    }
+    panel.appendChild(groupEl);
+  }
+  return panel;
+}
+
 /**
  * Render the overview dashboard into `container`: a top bar with two stat
- * tiles, a grid of session cards, and a skill-usage sidebar. A full
+ * tiles, a left date-grouped history list of non-live sessions, a grid of
+ * live-session cards, and a skill-usage sidebar. A full
  * rebuild each call, like the Phase 1 picker it replaces. Every
  * session/event-derived string goes through textContent; static chrome
  * may use literal strings.
@@ -777,42 +971,53 @@ export function renderOverview(container, model, onSelect, glowState) {
   const glowStorage = glowState && 'storage' in glowState ? glowState.storage : glowStorageOf();
   const glowCtx = { overrides: glowOverrides, storage: glowStorage, registry: new Map() };
 
+  const body = el('div', 'overview-body');
+
+  const sessions = Array.isArray(model.sessions) ? model.sessions : [];
+  const liveSessions = sessions.filter((s) => s && s.live === true);
+  const historySessions = sessions.filter((s) => s && s.live !== true);
+
+  // Far left, edge-docked: everything not live, as a compact date-grouped
+  // history list.
+  body.appendChild(buildHistoryPanel(historySessions, onSelect, nowMs));
+
+  // Center column: heading + stat tiles on top, then live-session cards.
+  const mainCol = el('div', 'overview-main');
+
   const topbar = el('div', 'overview-topbar');
   const heading = el('h1', 'picker-heading');
   heading.appendChild(text('Sessions'));
   topbar.appendChild(heading);
   topbar.appendChild(buildStatTile(liveSessionCount(model), 'live sessions'));
   topbar.appendChild(buildStatTile(runningAgentCount(model), 'subagents running'));
-  container.appendChild(topbar);
-
-  const body = el('div', 'overview-body');
+  mainCol.appendChild(topbar);
 
   const grid = el('div', 'overview-grid');
-  const sessions = Array.isArray(model.sessions) ? model.sessions : [];
-  if (sessions.length === 0) {
+  if (liveSessions.length === 0) {
     const empty = el('p', 'picker-empty');
-    empty.appendChild(text('No sessions found.'));
+    empty.appendChild(text('No live sessions.'));
     grid.appendChild(empty);
   } else {
-    for (const session of sessions) {
+    for (const session of liveSessions) {
       grid.appendChild(buildSessionCard(session, model, onSelect, nowMs));
     }
   }
-  body.appendChild(grid);
+  mainCol.appendChild(grid);
+  body.appendChild(mainCol);
 
   const sidebar = el('div', 'overview-sidebar');
   const sidebarHeading = el('h2', 'overview-sidebar-heading');
-  sidebarHeading.appendChild(text('Skills used'));
+  sidebarHeading.appendChild(text('Skills'));
   sidebar.appendChild(sidebarHeading);
 
   const skills = skillCountsSorted(model);
   if (skills.length === 0) {
     const empty = el('p', 'picker-empty');
-    empty.appendChild(text('No skills used yet.'));
+    empty.appendChild(text('No skills.'));
     sidebar.appendChild(empty);
   } else {
     for (const [name, count] of skills) {
-      const row = el('div', 'skill-row');
+      const row = el('div', `skill-row${count === 0 ? ' skill-row-unused' : ''}`);
       const { dot: glowDotEl, swatch: glowSwatchEl } = buildGlowControl();
       glowDotEl.addEventListener('click', (ev) => {
         if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
@@ -1421,6 +1626,20 @@ export function main() {
     window.location.hash = sessionHash(slug, sessionId);
   }
 
+  // One-shot fetch of installed skills for the sidebar. Any failure (no
+  // fetch in the environment, network error, non-array body) yields [].
+  function fetchAvailableSkills() {
+    try {
+      if (typeof fetch !== 'function') return Promise.resolve([]);
+      return fetch('/api/skills')
+        .then((r) => (r && r.ok ? r.json() : []))
+        .then((names) => (Array.isArray(names) ? names : []))
+        .catch(() => []);
+    } catch {
+      return Promise.resolve([]);
+    }
+  }
+
   function stopOverview() {
     if (overviewStream) {
       overviewStream.close();
@@ -1453,6 +1672,15 @@ export function main() {
 
     overviewModel = createOverviewModel();
     overviewDirty = false;
+
+    const modelRef = overviewModel;
+    fetchAvailableSkills().then((names) => {
+      // The overview may have been torn down (or remounted fresh) while the
+      // fetch was in flight -- only apply to the model it was started for.
+      if (overviewModel !== modelRef) return;
+      modelRef.availableSkills = names;
+      overviewDirty = true;
+    });
     // Overrides are read once per view mount (not once per render call --
     // the overview re-renders on a coalesced dirty tick) and held for this
     // mount's lifetime so a color chosen mid-session survives every

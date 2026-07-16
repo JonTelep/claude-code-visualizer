@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promises as fsp } from 'node:fs';
 
 import { listSessions } from './lib/sessions.js';
+import { listSkills } from './lib/skills.js';
 import { createSessionTailer } from './lib/tailer.js';
 import { createOverviewAggregator } from './lib/overview.js';
 
@@ -91,6 +92,11 @@ async function handleSessions(req, res, projectsDir) {
   } catch (err) {
     sendJson(res, 500, { error: 'failed to list sessions', message: String(err && err.message) });
   }
+}
+
+async function handleSkills(req, res, skillsDir) {
+  // listSkills never throws: a missing skills dir is just an empty list.
+  sendJson(res, 200, await listSkills(skillsDir));
 }
 
 function handleStream(req, res, projectsDir, url, onStreamOpen, onStreamClose) {
@@ -208,7 +214,7 @@ function handleOverview(req, res, projectsDir, onStreamOpen, onStreamClose) {
   aggregator.start();
 }
 
-function requestListener(projectsDir, getActiveStreams, incStreams, decStreams) {
+function requestListener(projectsDir, skillsDir, getActiveStreams, incStreams, decStreams) {
   return (req, res) => {
     let url;
     try {
@@ -222,6 +228,11 @@ function requestListener(projectsDir, getActiveStreams, incStreams, decStreams) 
 
     if (pathname === '/api/sessions') {
       handleSessions(req, res, projectsDir);
+      return;
+    }
+
+    if (pathname === '/api/skills') {
+      handleSkills(req, res, skillsDir);
       return;
     }
 
@@ -246,12 +257,13 @@ function requestListener(projectsDir, getActiveStreams, incStreams, decStreams) 
 
 /**
  * Start the visualizer server.
- * @param {{port?: number, projectsDir?: string}} opts
+ * @param {{port?: number, projectsDir?: string, skillsDir?: string}} opts
  * @returns {Promise<{server: import('node:http').Server, port: number, activeStreams: () => number}>}
  */
 export function startServer({
   port = Number(process.env.PORT ?? 3000),
   projectsDir = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects'),
+  skillsDir = process.env.CLAUDE_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills'),
 } = {}) {
   return new Promise((resolve, reject) => {
     let activeStreamCount = 0;
@@ -263,7 +275,7 @@ export function startServer({
     };
 
     const server = http.createServer(
-      requestListener(projectsDir, () => activeStreamCount, incStreams, decStreams)
+      requestListener(projectsDir, skillsDir, () => activeStreamCount, incStreams, decStreams)
     );
 
     server.on('error', reject);

@@ -554,7 +554,7 @@ test('ui-dom: agent headers and skill chips glow deterministically, survive tool
   }
 });
 
-test('ui-dom: renderOverview shows two cards, one live badge, correct stat tiles, a skill row, live-only activity, and click selection', async () => {
+test('ui-dom: renderOverview shows one live card, dead sessions as date-grouped history entries, correct stat tiles, a skill row, and click selection', async () => {
   const stub = installDomStub();
 
   try {
@@ -609,6 +609,18 @@ test('ui-dom: renderOverview shows two cards, one live badge, correct stat tiles
       slug: SLUG,
       sessionId: LIVE_ID,
       event: {
+        type: 'agent_spawn',
+        agentId: 'agent-explore-1',
+        agentType: 'Explore',
+        description: 'look around',
+        parentToolUseId: 'toolu_agent_1',
+      },
+    });
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: {
         type: 'tool_start',
         source: 'main',
         ts: '2024-01-01T00:00:01.000Z',
@@ -618,13 +630,22 @@ test('ui-dom: renderOverview shows two cards, one live badge, correct stat tiles
       },
     });
 
+    model.availableSkills = ['dataviz', 'verify'];
+
     let selected = null;
     mod.renderOverview(pickerDiv, model, (slug, sessionId) => {
       selected = { slug, sessionId };
     });
 
     const cards = pickerDiv.querySelectorAll('.session-card');
-    assert.equal(cards.length, 2, 'expected two session cards');
+    assert.equal(cards.length, 1, 'only the live session gets a card');
+    assert.ok(cards[0].querySelector('.card-title').textContent.includes('Live session'));
+    assert.ok(cards[0].querySelector('.card-activity'), 'live card must show a current activity line');
+
+    const subagentRows = cards[0].querySelectorAll('.card-subagent');
+    assert.equal(subagentRows.length, 1, 'the running spawn must render a subagent row inside its card');
+    assert.match(subagentRows[0].textContent, /Explore/);
+    assert.match(subagentRows[0].textContent, /look around/);
 
     const liveBadges = pickerDiv.querySelectorAll('.live-badge');
     assert.equal(liveBadges.length, 1, 'expected exactly one live badge');
@@ -635,17 +656,24 @@ test('ui-dom: renderOverview shows two cards, one live badge, correct stat tiles
     assert.equal(statNumbers[1].textContent, '1', 'subagents running tile should read 1');
 
     const skillRows = pickerDiv.querySelectorAll('.skill-row');
-    assert.equal(skillRows.length, 1);
+    assert.equal(skillRows.length, 2, 'used skill plus installed-but-unused skill');
     assert.match(skillRows[0].textContent, /dataviz/);
     assert.match(skillRows[0].textContent, /1/);
+    assert.ok(!skillRows[0].className.includes('skill-row-unused'), 'a used skill must not be dimmed');
+    assert.match(skillRows[1].textContent, /verify/);
+    assert.ok(skillRows[1].className.includes('skill-row-unused'), 'an unused installed skill renders dimmed at count 0');
 
-    const liveCard = cards.find((c) => c.querySelector('.card-title').textContent.includes('Live session'));
-    const deadCard = cards.find((c) => c.querySelector('.card-title').textContent.includes('Dead session'));
-    assert.ok(liveCard.querySelector('.card-activity'), 'live card must show a current activity line');
-    assert.ok(!deadCard.querySelector('.card-activity'), 'dead card must show no activity line');
+    const historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 1, 'the dead session must appear as a history entry');
+    assert.match(historyEntries[0].textContent, /Dead session/);
 
-    deadCard.dispatchEvent('click', {});
-    assert.deepEqual(selected, { slug: SLUG, sessionId: DEAD_ID }, 'clicking a card must select its slug + sessionId');
+    const groupLabels = pickerDiv.querySelectorAll('.history-group-label');
+    assert.equal(groupLabels.length, 1);
+    // An hour-old session is Today, or Yesterday when the test straddles midnight.
+    assert.match(groupLabels[0].textContent, /^(Today|Yesterday)$/);
+
+    historyEntries[0].dispatchEvent('click', {});
+    assert.deepEqual(selected, { slug: SLUG, sessionId: DEAD_ID }, 'clicking a history entry must select its slug + sessionId');
   } finally {
     stub.restore();
   }
