@@ -8,6 +8,10 @@ Code itself.
 **Zero dependencies.** Plain Node.js built-ins and hand-written HTML/CSS/JS. There is no
 `npm install` and no build step.
 
+![Overview dashboard](docs/images/overview.png)
+
+![Session flow board](docs/images/session.png)
+
 ## Features
 
 - **Overview dashboard** (`/`): stat tiles for live sessions and running subagents, a grid of
@@ -50,7 +54,7 @@ The server binds `127.0.0.1` only — your transcripts are never reachable from 
 ## Test it
 
 ```sh
-make test           # full suite: 61 tests, must exit cleanly
+make test           # full suite: 67 tests, must exit cleanly
 make check          # syntax-gate public/app.js only
 ```
 
