@@ -43,8 +43,9 @@ function ourCommandString() {
 test('install: fresh install into a missing file yields the documented structure', async () => {
   await withTmpDir(async (dir) => {
     const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
 
-    const { stdout } = await runInstaller(['--settings', settingsPath]);
+    const { stdout } = await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
     assert.match(stdout, new RegExp(settingsPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 
     const raw = await readFile(settingsPath, 'utf8');
@@ -72,6 +73,7 @@ test('install: fresh install into a missing file yields the documented structure
 test('install: idempotence and preservation together across two runs', async () => {
   await withTmpDir(async (dir) => {
     const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
     const original = {
       model: 'opus',
       hooks: {
@@ -81,7 +83,7 @@ test('install: idempotence and preservation together across two runs', async () 
     };
     await writeFile(settingsPath, JSON.stringify(original, null, 2));
 
-    await runInstaller(['--settings', settingsPath]);
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
     const afterFirst = JSON.parse(await readFile(settingsPath, 'utf8'));
     const rawFirst = await readFile(settingsPath, 'utf8');
 
@@ -98,7 +100,7 @@ test('install: idempotence and preservation together across two runs', async () 
     );
     assert.equal(oursFirst.length, 1);
 
-    await runInstaller(['--settings', settingsPath]);
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
     const rawSecond = await readFile(settingsPath, 'utf8');
     const afterSecond = JSON.parse(rawSecond);
 
@@ -121,6 +123,7 @@ test('install: idempotence and preservation together across two runs', async () 
 test('install: mixed-entry granularity replaces only the ours object, sibling survives, old path rewritten', async () => {
   await withTmpDir(async (dir) => {
     const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
     const siblingCommand = 'echo sibling-command';
     const oldOursCommand = 'node /old/checkout/scripts/ensure-server.js >/dev/null 2>&1';
     const original = {
@@ -137,7 +140,7 @@ test('install: mixed-entry granularity replaces only the ours object, sibling su
     };
     await writeFile(settingsPath, JSON.stringify(original, null, 2));
 
-    await runInstaller(['--settings', settingsPath]);
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
     const after = JSON.parse(await readFile(settingsPath, 'utf8'));
 
     assert.equal(after.hooks.SessionStart.length, 1);
@@ -161,16 +164,17 @@ test('install: mixed-entry granularity replaces only the ours object, sibling su
 test('install: malformed JSON exits 1, stderr non-empty, file untouched', async () => {
   await withTmpDir(async (dir) => {
     const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
     const malformed = '{oops';
     await writeFile(settingsPath, malformed);
 
     await assert.rejects(async () => {
-      await runInstaller(['--settings', settingsPath]);
+      await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
     });
 
     let stderrText = '';
     try {
-      await runInstaller(['--settings', settingsPath]);
+      await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
     } catch (err) {
       assert.equal(err.code, 1);
       assert.ok(err.stderr.length > 0, 'stderr non-empty');
@@ -189,6 +193,7 @@ test('install: malformed JSON exits 1, stderr non-empty, file untouched', async 
 test('uninstall: removes only ours, preserves siblings/other entries/other events, prunes empties, idempotent', async () => {
   await withTmpDir(async (dir) => {
     const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
     const siblingCommand = 'echo sibling-command';
     const unrelatedEntry = { hooks: [{ type: 'command', command: 'echo unrelated-entry' }] };
     const original = {
@@ -207,7 +212,7 @@ test('uninstall: removes only ours, preserves siblings/other entries/other event
     };
     await writeFile(settingsPath, JSON.stringify(original, null, 2));
 
-    const { stdout: out1 } = await runInstaller(['--settings', settingsPath, '--uninstall']);
+    const { stdout: out1 } = await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir, '--uninstall']);
     assert.ok(!/nothing to uninstall/.test(out1));
 
     const after = JSON.parse(await readFile(settingsPath, 'utf8'));
@@ -233,7 +238,7 @@ test('uninstall: removes only ours, preserves siblings/other entries/other event
     assert.equal(remainingOurs.length, 0);
 
     // Second uninstall: idempotent, exits 0, "nothing to uninstall".
-    const { stdout: out2 } = await runInstaller(['--settings', settingsPath, '--uninstall']);
+    const { stdout: out2 } = await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir, '--uninstall']);
     assert.match(out2, /nothing to uninstall/);
   });
 });
@@ -241,6 +246,7 @@ test('uninstall: removes only ours, preserves siblings/other entries/other event
 test('uninstall: prunes SessionStart and hooks entirely when only ours existed', async () => {
   await withTmpDir(async (dir) => {
     const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
     const original = {
       hooks: {
         SessionStart: [{ hooks: [{ type: 'command', command: ourCommandString() }] }],
@@ -248,7 +254,7 @@ test('uninstall: prunes SessionStart and hooks entirely when only ours existed',
     };
     await writeFile(settingsPath, JSON.stringify(original, null, 2));
 
-    await runInstaller(['--settings', settingsPath, '--uninstall']);
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir, '--uninstall']);
     const after = JSON.parse(await readFile(settingsPath, 'utf8'));
 
     assert.deepEqual(after, {});
@@ -258,7 +264,8 @@ test('uninstall: prunes SessionStart and hooks entirely when only ours existed',
 test('uninstall: missing settings file prints "nothing to uninstall" and exits 0', async () => {
   await withTmpDir(async (dir) => {
     const settingsPath = path.join(dir, 'settings.json');
-    const { stdout } = await runInstaller(['--settings', settingsPath, '--uninstall']);
+    const skillsDir = path.join(dir, 'skills');
+    const { stdout } = await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir, '--uninstall']);
     assert.match(stdout, /nothing to uninstall/);
     assert.ok(!fs.existsSync(settingsPath));
   });
@@ -267,8 +274,75 @@ test('uninstall: missing settings file prints "nothing to uninstall" and exits 0
 test('atomicity residue: after install, no .tmp file remains beside the settings file', async () => {
   await withTmpDir(async (dir) => {
     const settingsPath = path.join(dir, 'settings.json');
-    await runInstaller(['--settings', settingsPath]);
+    const skillsDir = path.join(dir, 'skills');
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
     assert.ok(fs.existsSync(settingsPath));
     assert.ok(!fs.existsSync(`${settingsPath}.tmp`));
+  });
+});
+
+test('skill install: renders SKILL.md with no __REPO_DIR__ remaining and a working absolute path', async () => {
+  await withTmpDir(async (dir) => {
+    const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
+
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
+
+    const skillPath = path.join(skillsDir, 'visualize', 'SKILL.md');
+    assert.ok(fs.existsSync(skillPath));
+    const rendered = await readFile(skillPath, 'utf8');
+    assert.ok(!rendered.includes('__REPO_DIR__'), 'no template placeholder remains');
+
+    const match = rendered.match(/node (\/\S+scripts\/ensure-server\.js)/);
+    assert.ok(match, 'rendered command line with absolute ensure-server.js path found');
+    const extractedEnsurePath = match[1];
+    assert.ok(path.isAbsolute(extractedEnsurePath));
+    assert.ok(fs.existsSync(extractedEnsurePath));
+    const repoDirFromCommand = path.dirname(path.dirname(extractedEnsurePath));
+    assert.ok(fs.existsSync(path.join(repoDirFromCommand, 'scripts', 'ensure-server.js')));
+  });
+});
+
+test('skill install: idempotent — installing twice yields a byte-identical SKILL.md', async () => {
+  await withTmpDir(async (dir) => {
+    const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
+
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
+    const first = await readFile(path.join(skillsDir, 'visualize', 'SKILL.md'), 'utf8');
+
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
+    const second = await readFile(path.join(skillsDir, 'visualize', 'SKILL.md'), 'utf8');
+
+    assert.equal(first, second);
+  });
+});
+
+test('skill uninstall: removes the skill directory when it is ours', async () => {
+  await withTmpDir(async (dir) => {
+    const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
+
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir]);
+    assert.ok(fs.existsSync(path.join(skillsDir, 'visualize', 'SKILL.md')));
+
+    await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir, '--uninstall']);
+    assert.ok(!fs.existsSync(path.join(skillsDir, 'visualize')));
+  });
+});
+
+test('skill uninstall: leaves an impostor skill dir in place and warns on stderr when the marker is absent', async () => {
+  await withTmpDir(async (dir) => {
+    const settingsPath = path.join(dir, 'settings.json');
+    const skillsDir = path.join(dir, 'skills');
+    const impostorDir = path.join(skillsDir, 'visualize');
+    await fs.promises.mkdir(impostorDir, { recursive: true });
+    const impostorPath = path.join(impostorDir, 'SKILL.md');
+    await writeFile(impostorPath, '---\nname: visualize\ndescription: not ours\n---\n\nsome unrelated content\n');
+
+    const { stderr } = await runInstaller(['--settings', settingsPath, '--skills-dir', skillsDir, '--uninstall']);
+
+    assert.ok(fs.existsSync(impostorPath), 'impostor SKILL.md left in place');
+    assert.ok(stderr.length > 0, 'warning printed to stderr');
   });
 });

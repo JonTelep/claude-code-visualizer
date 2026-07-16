@@ -14,8 +14,8 @@
 // command to the new absolute path rather than creating a duplicate entry.
 //
 // CLI contract: --settings <path> (default ~/.claude/settings.json),
-// --uninstall. Sync fs, zero dependencies: only node:fs, node:path, node:os,
-// node:url.
+// --skills-dir <path> (default ~/.claude/skills), --uninstall. Sync fs, zero
+// dependencies: only node:fs, node:path, node:os, node:url.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,24 +25,30 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.join(__dirname, '..');
 const ENSURE_SERVER_PATH = path.join(REPO_ROOT, 'scripts', 'ensure-server.js');
+const SKILL_TEMPLATE_PATH = path.join(REPO_ROOT, 'skills', 'visualize', 'SKILL.md');
+const SKILL_MARKER = 'scripts/ensure-server.js';
 
 /**
- * Parse argv into { settingsPath, uninstall }.
+ * Parse argv into { settingsPath, skillsDir, uninstall }.
  * @param {string[]} argv
  */
 function parseArgs(argv) {
   let settingsPath = path.join(os.homedir(), '.claude', 'settings.json');
+  let skillsDir = path.join(os.homedir(), '.claude', 'skills');
   let uninstall = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--settings') {
       i += 1;
       settingsPath = argv[i];
+    } else if (arg === '--skills-dir') {
+      i += 1;
+      skillsDir = argv[i];
     } else if (arg === '--uninstall') {
       uninstall = true;
     }
   }
-  return { settingsPath, uninstall };
+  return { settingsPath, skillsDir, uninstall };
 }
 
 /**
@@ -182,8 +188,48 @@ function applyUninstall(settings) {
   return true;
 }
 
+/**
+ * Render the repo-root skill template into `<skillsDir>/visualize/SKILL.md`,
+ * replacing every `__REPO_DIR__` occurrence with the absolute repo root
+ * (mkdir -p as needed).
+ * @param {string} skillsDir
+ */
+function installSkill(skillsDir) {
+  const template = fs.readFileSync(SKILL_TEMPLATE_PATH, 'utf8');
+  const rendered = template.split('__REPO_DIR__').join(REPO_ROOT);
+  const destDir = path.join(skillsDir, 'visualize');
+  fs.mkdirSync(destDir, { recursive: true });
+  fs.writeFileSync(path.join(destDir, 'SKILL.md'), rendered);
+}
+
+/**
+ * Remove `<skillsDir>/visualize/` recursively, but only if its SKILL.md
+ * contains the marker string `scripts/ensure-server.js` — never delete a
+ * user's unrelated skill that happens to share the name. If the marker is
+ * absent (or the skill dir/file doesn't exist), leave it in place; warn on
+ * stderr when a non-ours SKILL.md was found.
+ * @param {string} skillsDir
+ */
+function uninstallSkill(skillsDir) {
+  const destDir = path.join(skillsDir, 'visualize');
+  const skillFile = path.join(destDir, 'SKILL.md');
+  let contents;
+  try {
+    contents = fs.readFileSync(skillFile, 'utf8');
+  } catch {
+    return; // nothing there to remove
+  }
+  if (!contents.includes(SKILL_MARKER)) {
+    process.stderr.write(
+      `install-autostart: ${skillFile} does not look like ours (missing "${SKILL_MARKER}"); leaving it in place\n`
+    );
+    return;
+  }
+  fs.rmSync(destDir, { recursive: true, force: true });
+}
+
 function main() {
-  const { settingsPath, uninstall } = parseArgs(process.argv.slice(2));
+  const { settingsPath, skillsDir, uninstall } = parseArgs(process.argv.slice(2));
 
   let settings;
   try {
@@ -194,6 +240,7 @@ function main() {
   }
 
   if (uninstall) {
+    uninstallSkill(skillsDir);
     if (settings === null) {
       process.stdout.write('nothing to uninstall\n');
       return 0;
@@ -210,6 +257,7 @@ function main() {
 
   const next = applyInstall(settings === null ? {} : settings);
   writeJsonAtomic(settingsPath, next);
+  installSkill(skillsDir);
   process.stdout.write(`installed autostart hook in ${settingsPath}\n`);
   return 0;
 }
