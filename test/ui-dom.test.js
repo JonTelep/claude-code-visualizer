@@ -85,8 +85,11 @@ test('ui-dom: session view renders two agent columns with correct chip statuses'
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
 
-    assert.equal(StubEventSource.instances.length, 1, 'expected exactly one EventSource opened');
-    const source = StubEventSource.instances[0];
+    // Two streams have opened by now: the overview's (mounted on entering
+    // `#/` at main()) and the session's (opened on navigating away from
+    // it). The session's is the most recently opened.
+    assert.equal(StubEventSource.instances.length, 2, 'expected the overview stream plus the session stream opened');
+    const source = StubEventSource.instances[StubEventSource.instances.length - 1];
     source.triggerOpen();
 
     const events = loadFixtureEvents();
@@ -151,7 +154,9 @@ test('ui-dom: clicking a tool chip opens the detail pane showing running state, 
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
 
-    const source = StubEventSource.instances[0];
+    // The most recently opened stream is the session's (the overview's
+    // opened first, at main()'s initial mount, and was closed on navigating away).
+    const source = StubEventSource.instances[StubEventSource.instances.length - 1];
     source.triggerOpen();
 
     const sessionDiv = stub.document.getElementById('session');
@@ -230,7 +235,9 @@ test('ui-dom: agent columns render collapsed boxes with duration + count, header
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
 
-    const source = StubEventSource.instances[0];
+    // The most recently opened stream is the session's (the overview's
+    // opened first, at main()'s initial mount, and was closed on navigating away).
+    const source = StubEventSource.instances[StubEventSource.instances.length - 1];
     source.triggerOpen();
     for (const event of loadFixtureEvents()) source.emit(event);
 
@@ -296,44 +303,377 @@ test('ui-dom: navigating picker -> session -> picker clears every interval and c
 
     mod.main();
     await tick(3);
-    assert.equal(stub.intervalCounters.created, 1, 'picker should start exactly one interval');
+    assert.equal(stub.intervalCounters.created, 1, 'overview should start exactly one render interval');
+    assert.equal(StubEventSource.openCount, 1, 'overview should open exactly one stream');
 
-    // picker -> session (the session view starts its own 1s duration ticker)
+    // overview -> session (the session view starts its own 1s duration ticker)
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
-    assert.equal(stub.intervalCounters.cleared, 1, 'entering session must clear the picker interval');
+    assert.equal(stub.intervalCounters.cleared, 1, 'entering session must clear the overview render interval');
     assert.equal(stub.intervalCounters.created, 2, 'session view should start its duration ticker');
-    assert.equal(StubEventSource.instances.length, 1);
+    assert.equal(StubEventSource.closeCount, 1, 'entering session must close the overview stream');
+    assert.equal(StubEventSource.openCount, 2, 'entering session must open its own stream');
 
-    // session -> picker
+    // session -> overview
     stub.window.location.hash = '#/';
     await tick(3);
-    assert.equal(StubEventSource.closeCount, 1, 'leaving session must close its EventSource');
+    assert.equal(StubEventSource.closeCount, 2, 'leaving session must close its EventSource');
     assert.equal(stub.intervalCounters.cleared, 2, 'leaving session must clear its duration ticker');
-    assert.equal(stub.intervalCounters.created, 3, 'returning to picker should start a fresh interval');
+    assert.equal(stub.intervalCounters.created, 3, 'returning to overview should start a fresh render interval');
+    assert.equal(StubEventSource.openCount, 3, 'returning to overview should open a fresh stream');
 
-    // picker -> session -> picker again, to be sure repeated navigation
+    // overview -> session -> overview again, to be sure repeated navigation
     // does not accumulate anything.
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
     stub.window.location.hash = '#/';
     await tick(3);
 
-    // The test ends back on the picker, which legitimately keeps exactly
-    // one interval alive (its own poll timer) -- the invariant under test
-    // is that intervals never *accumulate* beyond that single active one,
-    // and that every stream, since none is open while on the picker, was
-    // fully closed.
+    // The test ends back on the overview, which legitimately keeps exactly
+    // one interval alive (its own render timer) and one stream open (its
+    // own) -- the invariant under test is that intervals and streams never
+    // *accumulate* beyond that single active one.
+    assert.equal(StubEventSource.openCount, 5, 'one stream opened per view entered: overview, session, overview, session, overview');
+    assert.equal(StubEventSource.closeCount, 4, 'every stream but the final overview one must have closed');
+    assert.equal(
+      StubEventSource.instances[StubEventSource.instances.length - 1].url,
+      '/api/overview',
+      'the one stream still open at the end must be the overview stream'
+    );
     assert.equal(
       stub.intervalCounters.created - stub.intervalCounters.cleared,
       1,
-      'exactly one interval (the current picker poll) should still be active, none leaked'
+      'exactly one interval (the current overview render timer) should still be active, none leaked'
+    );
+    assert.equal(stub.intervalCounters.active.size, 1, 'exactly one interval left active');
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: re-entering the overview via a picker -> picker hash change does not stack streams or leak intervals', async () => {
+  const stub = installDomStub({
+    sessionsResponse: [
+      {
+        projectSlug: SLUG,
+        sessionId: SESSION_ID,
+        title: 'Fix the flaky login test',
+        cwd: '/home/user/demo',
+        mtimeMs: Date.now(),
+        sizeBytes: 512,
+        live: true,
+      },
+    ],
+  });
+
+  try {
+    setUpDocument(stub);
+    const mod = await import(`../public/app.js?t=${Date.now()}-e`);
+
+    mod.main();
+    await tick(3);
+    assert.equal(StubEventSource.openCount, 1, 'overview should open exactly one stream on mount');
+    assert.equal(stub.intervalCounters.active.size, 1, 'overview should start exactly one active interval');
+
+    // Both '#/' and '#/not-a-session-route' parse to the picker route, so
+    // this is a picker -> picker transition: hashchange still fires (the
+    // stub always fires it on assignment), and route() calls showOverview()
+    // again without ever having left the overview.
+    stub.window.location.hash = '#/not-a-session-route';
+    await tick(3);
+
+    assert.equal(
+      StubEventSource.openCount - StubEventSource.closeCount,
+      1,
+      'exactly one overview stream should be open after a picker -> picker hash change'
     );
     assert.equal(
-      StubEventSource.openCount,
-      StubEventSource.closeCount,
-      'every EventSource opened must eventually be closed'
+      stub.intervalCounters.active.size,
+      1,
+      'exactly one interval should be active after a picker -> picker hash change'
     );
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: agent headers and skill chips glow deterministically, survive tool_end, cycle on click (with real stopPropagation), persist to localStorage, and reload on remount', async () => {
+  const stub = installDomStub({
+    sessionsResponse: [
+      {
+        projectSlug: SLUG,
+        sessionId: SESSION_ID,
+        title: 'Fix the flaky login test',
+        cwd: '/home/user/demo',
+        mtimeMs: Date.now(),
+        sizeBytes: 512,
+        live: true,
+      },
+    ],
+  });
+
+  try {
+    setUpDocument(stub);
+    const mod = await import(`../public/app.js?t=${Date.now()}-glow`);
+
+    mod.main();
+    await tick(3);
+
+    stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
+    await tick(3);
+
+    const source = StubEventSource.instances[StubEventSource.instances.length - 1];
+    source.triggerOpen();
+
+    // agent_spawn for a subagent typed 'Explore', then a Skill tool_start
+    // on it carrying input.skill:'dataviz'.
+    source.emit({
+      type: 'agent_spawn',
+      agentId: 'agent-explore-1',
+      agentType: 'Explore',
+      description: 'look around',
+      parentToolUseId: 'toolu_spawn_1',
+    });
+    source.emit({
+      type: 'tool_start',
+      source: 'agent-explore-1',
+      ts: '2024-01-01T00:00:00.000Z',
+      toolUseId: 'toolu_skill_glow',
+      name: 'Skill',
+      input: { skill: 'dataviz' },
+    });
+
+    const sessionDiv = stub.document.getElementById('session');
+    const columns = sessionDiv.querySelectorAll('.agent-column');
+    const subColumn = columns.find((c) => c.dataset.source === 'agent-explore-1');
+    assert.ok(subColumn, 'expected the Explore subagent column to exist');
+
+    const header = subColumn.querySelector('.agent-header');
+    const chip = subColumn.querySelector('.chip-tool');
+    assert.ok(chip, 'expected the Skill chip to have rendered');
+
+    function glowClassesOf(node) {
+      return node.className.split(/\s+/).filter((c) => /^glow-[0-7]$/.test(c));
+    }
+
+    const expectedAgentGlow = `glow-${mod.glowIndex('agent', 'Explore', { agent: {}, skill: {} })}`;
+    const expectedSkillGlow = `glow-${mod.glowIndex('skill', 'dataviz', { agent: {}, skill: {} })}`;
+
+    const headerGlowClasses = glowClassesOf(header);
+    assert.equal(headerGlowClasses.length, 1, 'header should carry exactly one glow-N class');
+    assert.equal(headerGlowClasses[0], expectedAgentGlow);
+
+    const chipGlowClasses = glowClassesOf(chip);
+    assert.equal(chipGlowClasses.length, 1, 'skill chip should carry exactly one glow-N class');
+    assert.equal(chipGlowClasses[0], expectedSkillGlow);
+
+    // Complete the tool -- patchToolChip must re-apply the glow class, or
+    // it vanishes the moment the tool finishes.
+    source.emit({
+      type: 'tool_end',
+      source: 'agent-explore-1',
+      ts: '2024-01-01T00:00:05.000Z',
+      toolUseId: 'toolu_skill_glow',
+      name: 'Skill',
+      isError: false,
+      result: 'done',
+    });
+    const chipGlowAfterEnd = glowClassesOf(chip);
+    assert.equal(chipGlowAfterEnd.length, 1, 'skill chip must still carry exactly one glow-N class after tool_end');
+    assert.equal(chipGlowAfterEnd[0], expectedSkillGlow, 'the glow color must be unchanged by tool_end');
+
+    // Click the header's glow-dot: must cycle the color, must NOT toggle
+    // the column's collapsed state (stopPropagation), and must persist
+    // the override to localStorage.
+    const glowDot = header.querySelector('.glow-dot');
+    assert.ok(glowDot, 'expected a glow-dot cycle control in the header');
+    assert.ok(subColumn.classList.contains('collapsed'), 'column starts collapsed');
+
+    const oldIdx = Number(expectedAgentGlow.slice('glow-'.length));
+    const expectedNextIdx = (oldIdx + 1) % 8;
+
+    glowDot.dispatchEvent('click', {});
+
+    const headerGlowAfterCycle = glowClassesOf(header);
+    assert.equal(headerGlowAfterCycle.length, 1, 'exactly one glow-N class after cycling, not two');
+    assert.equal(headerGlowAfterCycle[0], `glow-${expectedNextIdx}`, 'clicking the dot must advance the color by one, mod 8');
+    assert.ok(subColumn.classList.contains('collapsed'), 'clicking the glow-dot must not toggle the column (stopPropagation)');
+
+    const stored = stub.localStorage.getItem('vcc.glowOverrides');
+    assert.ok(stored, 'the override must be persisted to localStorage');
+    const parsedStored = JSON.parse(stored);
+    assert.equal(parsedStored.agent.Explore, expectedNextIdx);
+
+    // Positive control: clicking the header itself (not the dot) DOES
+    // toggle the column -- proves the stub's bubbling path is live, so the
+    // negative assertion above actually means something.
+    header.dispatchEvent('click', {});
+    assert.ok(subColumn.classList.contains('expanded'), 'clicking the header itself must expand the column');
+    header.dispatchEvent('click', {});
+    assert.ok(subColumn.classList.contains('collapsed'), 'second header click collapses again');
+
+    // Destroy and remount with the same stub storage: the override must
+    // still apply via the real load path (loadGlowOverrides(window.localStorage)
+    // on the fresh mount), not a shared in-memory variable.
+    stub.window.location.hash = '#/';
+    await tick(3);
+    stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
+    await tick(3);
+
+    const source2 = StubEventSource.instances[StubEventSource.instances.length - 1];
+    source2.triggerOpen();
+    source2.emit({
+      type: 'agent_spawn',
+      agentId: 'agent-explore-1',
+      agentType: 'Explore',
+      description: 'look around',
+      parentToolUseId: 'toolu_spawn_1',
+    });
+    source2.emit({
+      type: 'tool_start',
+      source: 'agent-explore-1',
+      ts: '2024-01-01T00:00:00.000Z',
+      toolUseId: 'toolu_x',
+      name: 'Bash',
+      input: { command: 'echo hi' },
+    });
+
+    const sessionDiv2 = stub.document.getElementById('session');
+    const columns2 = sessionDiv2.querySelectorAll('.agent-column');
+    const subColumn2 = columns2.find((c) => c.dataset.source === 'agent-explore-1');
+    const header2 = subColumn2.querySelector('.agent-header');
+    const header2Glow = glowClassesOf(header2);
+    assert.equal(header2Glow.length, 1);
+    assert.equal(
+      header2Glow[0],
+      `glow-${expectedNextIdx}`,
+      'the overridden color must persist through a real remount reading window.localStorage, not an in-memory variable'
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: renderOverview shows one live card, dead sessions as date-grouped history entries, correct stat tiles, a skill row, and click selection', async () => {
+  const stub = installDomStub();
+
+  try {
+    const pickerDiv = stub.document.createElement('div');
+    pickerDiv.id = 'picker';
+
+    const mod = await import(`../public/app.js?t=${Date.now()}-overview-render`);
+
+    const LIVE_ID = SESSION_ID;
+    const DEAD_ID = 'bbbb1111-2222-3333-4444-555566667777';
+
+    const model = mod.createOverviewModel();
+    mod.applyOverviewEvent(model, {
+      type: 'sessions_snapshot',
+      sessions: [
+        {
+          projectSlug: SLUG,
+          sessionId: LIVE_ID,
+          title: 'Live session',
+          cwd: '/home/user/demo',
+          mtimeMs: Date.now(),
+          sizeBytes: 512,
+          live: true,
+        },
+        {
+          projectSlug: SLUG,
+          sessionId: DEAD_ID,
+          title: 'Dead session',
+          cwd: '/home/user/demo2',
+          mtimeMs: Date.now() - 3600_000,
+          sizeBytes: 256,
+          live: false,
+        },
+      ],
+    });
+
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: {
+        type: 'tool_start',
+        source: 'main',
+        ts: '2024-01-01T00:00:00.000Z',
+        toolUseId: 'toolu_agent_1',
+        name: 'Agent',
+        input: { description: 'do work' },
+      },
+    });
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: {
+        type: 'agent_spawn',
+        agentId: 'agent-explore-1',
+        agentType: 'Explore',
+        description: 'look around',
+        parentToolUseId: 'toolu_agent_1',
+      },
+    });
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: {
+        type: 'tool_start',
+        source: 'main',
+        ts: '2024-01-01T00:00:01.000Z',
+        toolUseId: 'toolu_skill_1',
+        name: 'Skill',
+        input: { skill: 'dataviz' },
+      },
+    });
+
+    model.availableSkills = ['dataviz', 'verify'];
+
+    let selected = null;
+    mod.renderOverview(pickerDiv, model, (slug, sessionId) => {
+      selected = { slug, sessionId };
+    });
+
+    const cards = pickerDiv.querySelectorAll('.session-card');
+    assert.equal(cards.length, 1, 'only the live session gets a card');
+    assert.ok(cards[0].querySelector('.card-title').textContent.includes('Live session'));
+    assert.ok(cards[0].querySelector('.card-activity'), 'live card must show a current activity line');
+
+    const subagentRows = cards[0].querySelectorAll('.card-subagent');
+    assert.equal(subagentRows.length, 1, 'the running spawn must render a subagent row inside its card');
+    assert.match(subagentRows[0].textContent, /Explore/);
+    assert.match(subagentRows[0].textContent, /look around/);
+
+    const liveBadges = pickerDiv.querySelectorAll('.live-badge');
+    assert.equal(liveBadges.length, 1, 'expected exactly one live badge');
+
+    const statNumbers = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbers.length, 2);
+    assert.equal(statNumbers[0].textContent, '1', 'live sessions tile should read 1');
+    assert.equal(statNumbers[1].textContent, '1', 'subagents running tile should read 1');
+
+    const skillRows = pickerDiv.querySelectorAll('.skill-row');
+    assert.equal(skillRows.length, 2, 'used skill plus installed-but-unused skill');
+    assert.match(skillRows[0].textContent, /dataviz/);
+    assert.match(skillRows[0].textContent, /1/);
+    assert.ok(!skillRows[0].className.includes('skill-row-unused'), 'a used skill must not be dimmed');
+    assert.match(skillRows[1].textContent, /verify/);
+    assert.ok(skillRows[1].className.includes('skill-row-unused'), 'an unused installed skill renders dimmed at count 0');
+
+    const historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 1, 'the dead session must appear as a history entry');
+    assert.match(historyEntries[0].textContent, /Dead session/);
+
+    const groupLabels = pickerDiv.querySelectorAll('.history-group-label');
+    assert.equal(groupLabels.length, 1);
+    // An hour-old session is Today, or Yesterday when the test straddles midnight.
+    assert.match(groupLabels[0].textContent, /^(Today|Yesterday)$/);
+
+    historyEntries[0].dispatchEvent('click', {});
+    assert.deepEqual(selected, { slug: SLUG, sessionId: DEAD_ID }, 'clicking a history entry must select its slug + sessionId');
   } finally {
     stub.restore();
   }

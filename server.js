@@ -10,7 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { promises as fsp } from 'node:fs';
 
 import { listSessions } from './lib/sessions.js';
+import { listSkills } from './lib/skills.js';
 import { createSessionTailer } from './lib/tailer.js';
+import { createOverviewAggregator } from './lib/overview.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -92,6 +94,11 @@ async function handleSessions(req, res, projectsDir) {
   }
 }
 
+async function handleSkills(req, res, skillsDir) {
+  // listSkills never throws: a missing skills dir is just an empty list.
+  sendJson(res, 200, await listSkills(skillsDir));
+}
+
 function handleStream(req, res, projectsDir, url, onStreamOpen, onStreamClose) {
   const slug = url.searchParams.get('slug');
   const sessionId = url.searchParams.get('session');
@@ -171,7 +178,43 @@ function handleStream(req, res, projectsDir, url, onStreamOpen, onStreamClose) {
   }
 }
 
-function requestListener(projectsDir, getActiveStreams, incStreams, decStreams) {
+function handleOverview(req, res, projectsDir, onStreamOpen, onStreamClose) {
+  onStreamOpen();
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+  });
+  res.flushHeaders();
+
+  const aggregator = createOverviewAggregator({
+    projectsDir,
+    onEvent(event) {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    },
+  });
+
+  const keepaliveTimer = setInterval(() => {
+    res.write(': keepalive\n\n');
+  }, KEEPALIVE_MS);
+
+  let cleaned = false;
+  function cleanup() {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(keepaliveTimer);
+    aggregator.stop();
+    onStreamClose();
+  }
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+
+  aggregator.start();
+}
+
+function requestListener(projectsDir, skillsDir, getActiveStreams, incStreams, decStreams) {
   return (req, res) => {
     let url;
     try {
@@ -188,8 +231,18 @@ function requestListener(projectsDir, getActiveStreams, incStreams, decStreams) 
       return;
     }
 
+    if (pathname === '/api/skills') {
+      handleSkills(req, res, skillsDir);
+      return;
+    }
+
     if (pathname === '/api/stream') {
       handleStream(req, res, projectsDir, url, incStreams, decStreams);
+      return;
+    }
+
+    if (pathname === '/api/overview') {
+      handleOverview(req, res, projectsDir, incStreams, decStreams);
       return;
     }
 
@@ -204,12 +257,13 @@ function requestListener(projectsDir, getActiveStreams, incStreams, decStreams) 
 
 /**
  * Start the visualizer server.
- * @param {{port?: number, projectsDir?: string}} opts
+ * @param {{port?: number, projectsDir?: string, skillsDir?: string}} opts
  * @returns {Promise<{server: import('node:http').Server, port: number, activeStreams: () => number}>}
  */
 export function startServer({
   port = Number(process.env.PORT ?? 3000),
   projectsDir = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects'),
+  skillsDir = process.env.CLAUDE_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills'),
 } = {}) {
   return new Promise((resolve, reject) => {
     let activeStreamCount = 0;
@@ -221,7 +275,7 @@ export function startServer({
     };
 
     const server = http.createServer(
-      requestListener(projectsDir, () => activeStreamCount, incStreams, decStreams)
+      requestListener(projectsDir, skillsDir, () => activeStreamCount, incStreams, decStreams)
     );
 
     server.on('error', reject);

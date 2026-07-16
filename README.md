@@ -1,0 +1,93 @@
+# visualize-claude-code
+
+A live visualizer for [Claude Code](https://claude.com/claude-code) sessions. It reads the
+transcript files Claude Code already writes under `~/.claude/projects/` and renders, in your
+browser, what every session is doing right now — no plugins, no hooks, no changes to Claude
+Code itself.
+
+**Zero dependencies.** Plain Node.js built-ins and hand-written HTML/CSS/JS. There is no
+`npm install` and no build step.
+
+![Overview dashboard](docs/images/overview.png)
+
+![Session flow board](docs/images/session.png)
+
+## Features
+
+- **Overview dashboard** (`/`): stat tiles for live sessions and running subagents, a grid of
+  session cards (live ones show their current tool activity), and a sidebar counting skill
+  usage by name — all streaming live over SSE.
+- **Session flow board** (click any card): one column per agent (main agent plus every
+  spawned subagent), a chronological timeline of tool/skill chips per column, and SVG edges
+  linking each subagent to the `Agent` tool call that spawned it.
+- **Detail pane**: click any tool chip, prompt, or agent header to see its exact input and
+  output, verbatim.
+- **Glow theming**: every agent type and skill name gets its own color, consistent across
+  views. Click a color dot (on an agent header or a sidebar skill row) to cycle it through
+  the 8-color palette; choices persist in `localStorage`.
+
+## Requirements
+
+- Node.js **>= 22** (this machine runs v25). Nothing else.
+- Claude Code writing transcripts to `~/.claude/projects/` (the default).
+
+## Run it
+
+```sh
+make start          # serves http://localhost:3000
+# or
+node server.js
+```
+
+Then open **http://localhost:3000**. Start (or continue) a Claude Code session in any
+terminal and watch its card go `LIVE` — click it for the flow board.
+
+Configuration is via environment variables only:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `3000` | HTTP port (`make start PORT=4000`) |
+| `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Where to read transcripts from |
+
+The server binds `127.0.0.1` only — your transcripts are never reachable from the network.
+
+## Test it
+
+```sh
+make test           # full suite: 67 tests, must exit cleanly
+make check          # syntax-gate public/app.js only
+```
+
+The suite runs entirely against checked-in fixtures (`test/fixtures/`) — it never reads your
+real transcripts. Two flagship e2e tests are the project's load-bearing guarantees and must
+stay green forever:
+
+- `e2e: appended transcript lines reach the SSE stream within 2s` (`test/e2e-replay.test.js`)
+- `e2e: overview stream aggregates live sessions and delivers appended events within 2s`
+  (`test/e2e-overview.test.js`)
+
+## How it works
+
+```
+~/.claude/projects/<slug>/<sessionId>.jsonl          main transcript (JSONL)
+~/.claude/projects/<slug>/<sessionId>/subagents/     one transcript + meta per subagent
+        │
+        ▼  500ms polling tailer (lib/tailer.js) — offsets only move forward
+lib/parser.js   normalizes lines into a frozen event vocabulary:
+                session_title · prompt · assistant_text · tool_start · tool_end · agent_spawn
+        │
+        ▼
+server.js       GET /api/sessions   session index (JSON)
+                GET /api/stream     one session's events (SSE: replay, then live tail)
+                GET /api/overview   all live sessions' events + session-list snapshots (SSE)
+        │
+        ▼
+public/app.js   pure reducers build in-memory models; the DOM layer patches incrementally
+```
+
+Design rules the code holds itself to: transcript-derived strings only ever reach the DOM
+via `textContent` (transcripts are untrusted text); the parser does no I/O; the server
+validates every path parameter and resolves static paths inside `public/` only; a session
+is "live" when its transcript changed in the last 30 seconds.
+
+See `CONVENTIONS.md` for the full anchored conventions document.

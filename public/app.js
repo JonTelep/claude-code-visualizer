@@ -388,6 +388,317 @@ function safeStringifyPretty(value) {
 }
 
 // ---------------------------------------------------------------------
+// Pure: overview model reducer + selectors
+// ---------------------------------------------------------------------
+
+/**
+ * Create a fresh overview-dashboard model.
+ * @returns {{sessions: Array<object>, sessionModels: Map<string, object>, lastTool: Map<string, object>, skillCounts: Map<string, number>, availableSkills: string[]}}
+ */
+export function createOverviewModel() {
+  return {
+    sessions: [],
+    sessionModels: new Map(),
+    lastTool: new Map(),
+    skillCounts: new Map(),
+    // Installed-skill names from GET /api/skills, loaded once per overview
+    // mount; merged into the sidebar as zero-count rows until used.
+    availableSkills: [],
+  };
+}
+
+/**
+ * Apply one message from the `/api/overview` SSE stream to the overview
+ * model, mutating it in place. `sessions_snapshot` replaces the session
+ * list wholesale; `session_event` delegates its inner event to the
+ * existing Phase 1 `applyEvent` reducer against a per-session sub-model,
+ * keyed by `${slug}/${sessionId}` (note the wire's `slug` vs.
+ * `listSessions`'s `projectSlug` -- callers joining against
+ * `model.sessions` must build the same key from
+ * `${session.projectSlug}/${session.sessionId}`).
+ * @param {object} model
+ * @param {object} ev
+ * @returns {object|null} change descriptor, or null if nothing changed
+ */
+export function applyOverviewEvent(model, ev) {
+  if (!ev || typeof ev !== 'object') return null;
+
+  if (ev.type === 'sessions_snapshot') {
+    model.sessions = Array.isArray(ev.sessions) ? ev.sessions : [];
+    return { kind: 'snapshot' };
+  }
+
+  if (ev.type === 'session_event') {
+    const key = `${ev.slug}/${ev.sessionId}`;
+    let sessionModel = model.sessionModels.get(key);
+    if (!sessionModel) {
+      sessionModel = createModel();
+      model.sessionModels.set(key, sessionModel);
+    }
+
+    const change = applyEvent(sessionModel, ev.event);
+
+    if (ev.event && ev.event.type === 'tool_start' && change && change.item) {
+      model.lastTool.set(key, change.item);
+      if (ev.event.name === 'Skill') {
+        const skill =
+          typeof ev.event.input?.skill === 'string' && ev.event.input.skill !== ''
+            ? ev.event.input.skill
+            : '(unknown)';
+        model.skillCounts.set(skill, (model.skillCounts.get(skill) || 0) + 1);
+      }
+    }
+
+    return { kind: 'update', key };
+  }
+
+  return null;
+}
+
+/**
+ * Count sessions currently marked live in the latest snapshot.
+ * @param {object} model
+ * @returns {number}
+ */
+export function liveSessionCount(model) {
+  if (!Array.isArray(model.sessions)) return 0;
+  return model.sessions.filter((s) => s && s.live === true).length;
+}
+
+/**
+ * Count running subagents across every live session: tool items named
+ * 'Agent' or 'Task' with status 'running' in that session's main agent.
+ * Dead sessions (per the latest snapshot) never count, even if a stale
+ * per-session model still shows a running spawn -- the session is no
+ * longer being tailed, so that state can never update again.
+ * @param {object} model
+ * @returns {number}
+ */
+export function runningAgentCount(model) {
+  if (!Array.isArray(model.sessions)) return 0;
+  let count = 0;
+  for (const session of model.sessions) {
+    if (!session || session.live !== true) continue;
+    const key = `${session.projectSlug}/${session.sessionId}`;
+    const sessionModel = model.sessionModels.get(key);
+    if (!sessionModel) continue;
+    const main = sessionModel.agents.get('main');
+    if (!main) continue;
+    for (const item of main.items) {
+      if (item.kind === 'tool' && (item.name === 'Agent' || item.name === 'Task') && item.status === 'running') {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Skill usage counts as [name, count] pairs, sorted count-descending then
+ * name-ascending for deterministic sidebar order. Installed-but-unused
+ * skills (model.availableSkills) are merged in at count 0, so the sidebar
+ * shows everything available, not just what has run.
+ * @param {object} model
+ * @returns {Array<[string, number]>}
+ */
+export function skillCountsSorted(model) {
+  const counts = new Map(model.skillCounts);
+  if (Array.isArray(model.availableSkills)) {
+    for (const name of model.availableSkills) {
+      if (typeof name === 'string' && name !== '' && !counts.has(name)) counts.set(name, 0);
+    }
+  }
+  const pairs = Array.from(counts.entries());
+  pairs.sort((a, b) => {
+    if (b[1] !== a[1]) return b[1] - a[1];
+    if (a[0] < b[0]) return -1;
+    if (a[0] > b[0]) return 1;
+    return 0;
+  });
+  return pairs;
+}
+
+/**
+ * Compute the tree of currently-running subagents for one session model.
+ * A subagent is "running" when its spawning tool chip (parentToolUseId,
+ * looked up across every agent's tool index) still has status 'running'.
+ * Children hang off whichever agent owns that spawning chip, so a
+ * sub-subagent nests under the subagent that called it, not under main.
+ * Returns a forest rooted at main's direct children:
+ * [{source, agentType, description, children: [...]}].
+ * @param {object|null|undefined} sessionModel a Phase 1 session model
+ * @returns {Array<object>}
+ */
+export function runningSubagentTree(sessionModel) {
+  if (!sessionModel || !sessionModel.agents) return [];
+
+  // toolUseId -> owning agent source, across all agents.
+  const chipOwner = new Map();
+  for (const [source, agent] of sessionModel.agents) {
+    for (const toolUseId of agent._toolIndex.keys()) chipOwner.set(toolUseId, source);
+  }
+
+  // caller source -> [running subagent sources], in agent-map insertion order.
+  const childrenOf = new Map();
+  for (const [source, agent] of sessionModel.agents) {
+    if (source === 'main' || !agent.parentToolUseId) continue;
+    const owner = chipOwner.get(agent.parentToolUseId);
+    if (owner == null) continue;
+    const chip = sessionModel.agents.get(owner)._toolIndex.get(agent.parentToolUseId);
+    if (!chip || chip.status !== 'running') continue;
+    let list = childrenOf.get(owner);
+    if (!list) {
+      list = [];
+      childrenOf.set(owner, list);
+    }
+    list.push(source);
+  }
+
+  const visited = new Set();
+  function build(source) {
+    const nodes = [];
+    for (const child of childrenOf.get(source) || []) {
+      if (visited.has(child)) continue;
+      visited.add(child);
+      const agent = sessionModel.agents.get(child);
+      nodes.push({
+        source: child,
+        agentType: (agent && agent.agentType) || 'agent',
+        description: (agent && agent.description) || '',
+        children: build(child),
+      });
+    }
+    return nodes;
+  }
+  return build('main');
+}
+
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function sameLocalDay(a, b) {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+/**
+ * Human date-group label for a timestamp, relative to `nowMs`: 'Today',
+ * 'Yesterday', 'Jul 14' (same year), or 'Jul 14, 2025' (other years).
+ * Local time, hand-rolled, no date library.
+ * @param {number} mtimeMs
+ * @param {number} nowMs
+ * @returns {string}
+ */
+export function dateGroupLabel(mtimeMs, nowMs) {
+  const d = new Date(mtimeMs);
+  const now = new Date(nowMs);
+  if (sameLocalDay(d, now)) return 'Today';
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (sameLocalDay(d, yesterday)) return 'Yesterday';
+  const base = `${MONTH_NAMES[d.getMonth()]} ${d.getDate()}`;
+  return d.getFullYear() === now.getFullYear() ? base : `${base}, ${d.getFullYear()}`;
+}
+
+/**
+ * Group sessions into date buckets for the history list: sorted newest
+ * first, then bucketed by local calendar day. Returns
+ * [{label, sessions:[...]}] with groups in newest-day-first order.
+ * @param {Array<object>} sessions
+ * @param {number} nowMs
+ * @returns {Array<{label: string, sessions: Array<object>}>}
+ */
+export function groupSessionsByDate(sessions, nowMs) {
+  const sorted = (Array.isArray(sessions) ? sessions.slice() : []).sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0));
+  const groups = [];
+  let current = null;
+  for (const session of sorted) {
+    const d = new Date(session.mtimeMs || 0);
+    const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+    if (!current || current.dayKey !== dayKey) {
+      current = { dayKey, label: dateGroupLabel(session.mtimeMs || 0, nowMs), sessions: [] };
+      groups.push(current);
+    }
+    current.sessions.push(session);
+  }
+  return groups.map(({ label, sessions: grouped }) => ({ label, sessions: grouped }));
+}
+
+// ---------------------------------------------------------------------
+// Pure: glow theming -- deterministic color assignment + persistence
+// ---------------------------------------------------------------------
+
+/**
+ * Standard 32-bit FNV-1a hash over a string's UTF-16 code units.
+ * @param {string} str
+ * @returns {number} unsigned 32-bit hash
+ */
+export function fnv1a32(str) {
+  const s = String(str);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < s.length; i += 1) {
+    hash ^= s.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Resolve the palette index (0-7) for a given agent type or skill name.
+ * An integer 0-7 override wins; otherwise the index is a deterministic
+ * hash of `${kind}:${name}` so the same name always lands on the same
+ * color across views/reloads absent an override.
+ * @param {'agent'|'skill'} kind
+ * @param {string} name
+ * @param {{agent?: object, skill?: object}} [overrides]
+ * @returns {number} 0-7
+ */
+export function glowIndex(kind, name, overrides) {
+  const override = overrides && overrides[kind] ? overrides[kind][name] : undefined;
+  if (Number.isInteger(override) && override >= 0 && override <= 7) return override;
+  return fnv1a32(`${kind}:${name}`) % 8;
+}
+
+const GLOW_STORAGE_KEY = 'vcc.glowOverrides';
+
+function emptyGlowOverrides() {
+  return { agent: {}, skill: {} };
+}
+
+/**
+ * Load persisted glow color overrides. Never throws: missing key,
+ * unparsable JSON, a wrong-shaped value, or a throwing storage (localStorage
+ * can throw in private browsing modes) all fall back to the empty shape.
+ * @param {{getItem: (key:string) => string|null}|null|undefined} storage
+ * @returns {{agent: object, skill: object}}
+ */
+export function loadGlowOverrides(storage) {
+  try {
+    if (!storage || typeof storage.getItem !== 'function') return emptyGlowOverrides();
+    const raw = storage.getItem(GLOW_STORAGE_KEY);
+    if (typeof raw !== 'string') return emptyGlowOverrides();
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return emptyGlowOverrides();
+    const agent = parsed.agent && typeof parsed.agent === 'object' ? parsed.agent : {};
+    const skill = parsed.skill && typeof parsed.skill === 'object' ? parsed.skill : {};
+    return { agent, skill };
+  } catch {
+    return emptyGlowOverrides();
+  }
+}
+
+/**
+ * Persist glow color overrides. Never throws.
+ * @param {{setItem: (key:string, value:string) => void}|null|undefined} storage
+ * @param {{agent: object, skill: object}} overrides
+ */
+export function saveGlowOverrides(storage, overrides) {
+  try {
+    if (!storage || typeof storage.setItem !== 'function') return;
+    storage.setItem(GLOW_STORAGE_KEY, JSON.stringify(overrides));
+  } catch {
+    // localStorage can throw (e.g. private browsing, quota) -- never propagate.
+  }
+}
+
+// ---------------------------------------------------------------------
 // DOM layer -- everything below touches document/window, but only ever
 // from inside functions, never at module-evaluation time.
 // ---------------------------------------------------------------------
@@ -411,79 +722,334 @@ function text(str) {
   return document.createTextNode(str == null ? '' : String(str));
 }
 
-/**
- * Render the session picker rows into `container` from a sessions array.
- * Static chrome (empty-state message) may use literal-string innerHTML;
- * every session-derived string goes through textContent.
- * @param {HTMLElement} container
- * @param {Array<object>} sessions
- * @param {(slug:string, sessionId:string) => void} onSelect
- * @param {number} nowMs
- */
-export function renderPicker(container, sessions, onSelect, nowMs) {
-  clearChildren(container);
+// ---------------- Glow theming: DOM wiring ----------------
+//
+// `applyGlow` strips any existing `glow-N` class from a node (by parsing
+// `className`, never `classList` -- the stub's classList has no iteration
+// API) and adds the current one, registering the node under `kind:name` so
+// `cycleGlow` can update every node sharing that key in one pass. Note the
+// strip predicate matches exactly `glow-0`..`glow-7`, not any `glow-`
+// prefix: a couple of nodes (the cycle button's swatch) permanently carry
+// the chrome classes `glow-dot`/`glow-swatch`, which also start with
+// "glow-" -- a naive prefix strip would erase those every time the color
+// is reapplied.
 
+function stripGlowClasses(className) {
+  return (className || '')
+    .split(/\s+/)
+    .filter((c) => c && !/^glow-[0-7]$/.test(c));
+}
+
+function applyGlow(registry, node, kind, name, overrides) {
+  const idx = glowIndex(kind, name, overrides);
+  const classes = stripGlowClasses(node.className);
+  classes.push(`glow-${idx}`);
+  node.className = classes.join(' ');
+  const key = `${kind}:${name}`;
+  let set = registry.get(key);
+  if (!set) {
+    set = new Set();
+    registry.set(key, set);
+  }
+  set.add(node);
+  return idx;
+}
+
+function cycleGlow(glowCtx, kind, name) {
+  const { overrides, storage, registry } = glowCtx;
+  const current = glowIndex(kind, name, overrides);
+  const next = (current + 1) % 8;
+  if (!overrides[kind] || typeof overrides[kind] !== 'object') overrides[kind] = {};
+  overrides[kind][name] = next;
+  saveGlowOverrides(storage, overrides);
+  const set = registry.get(`${kind}:${name}`);
+  if (set) {
+    for (const node of set) applyGlow(registry, node, kind, name, overrides);
+  }
+}
+
+/**
+ * Build the small round cycle-color control: a `<button class="glow-dot">`
+ * holding a `<span class="glow-swatch">` that carries the current
+ * `glow-N` class (its background comes from a compound CSS rule,
+ * `.glow-swatch.glow-N`). Caller wires the click handler and calls
+ * `applyGlow` on the returned `swatch` (registered under the same key as
+ * whatever else glows for that name, so cycling updates both together).
+ * @returns {{dot: Node, swatch: Node}}
+ */
+function buildGlowControl() {
+  const dot = document.createElement('button');
+  dot.type = 'button';
+  dot.className = 'glow-dot';
+  dot.setAttribute('aria-label', 'Change color');
+  const swatch = el('span', 'glow-swatch');
+  dot.appendChild(swatch);
+  return { dot, swatch };
+}
+
+function glowStorageOf() {
+  return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null;
+}
+
+function buildStatTile(value, label) {
+  const tile = el('div', 'stat-tile');
+  const number = el('div', 'stat-tile-number');
+  number.appendChild(text(String(value)));
+  const labelEl = el('div', 'stat-tile-label');
+  labelEl.appendChild(text(label));
+  tile.appendChild(number);
+  tile.appendChild(labelEl);
+  return tile;
+}
+
+function buildSubagentList(nodes, nested) {
+  const wrap = el('div', `card-subagent-list${nested ? ' card-subagent-children' : ''}`);
+  for (const node of nodes) {
+    const row = el('div', 'card-subagent');
+    const dot = el('span', 'agent-dot agent-dot-running');
+    row.appendChild(dot);
+    const typeEl = el('span', 'card-subagent-type');
+    typeEl.appendChild(text(node.agentType));
+    row.appendChild(typeEl);
+    if (node.description) {
+      const descEl = el('span', 'card-subagent-desc');
+      descEl.appendChild(text(node.description));
+      row.appendChild(descEl);
+    }
+    wrap.appendChild(row);
+    if (node.children.length > 0) {
+      wrap.appendChild(buildSubagentList(node.children, true));
+    }
+  }
+  return wrap;
+}
+
+function buildSessionCard(session, model, onSelect, nowMs) {
+  const card = el('div', 'session-card');
+  card.setAttribute('role', 'button');
+  card.setAttribute('tabindex', '0');
+
+  const titleLine = el('div', 'card-title');
+  titleLine.appendChild(text(session.title));
+  if (session.live) {
+    const badge = el('span', 'live-badge');
+    badge.appendChild(text('LIVE'));
+    titleLine.appendChild(badge);
+  }
+  card.appendChild(titleLine);
+
+  const cwdLine = el('div', 'card-cwd');
+  cwdLine.appendChild(text(session.cwd));
+  card.appendChild(cwdLine);
+
+  const metaLine = el('div', 'card-meta');
+  metaLine.appendChild(text(`${relativeTime(session.mtimeMs, nowMs)} · ${formatBytes(session.sizeBytes)}`));
+  card.appendChild(metaLine);
+
+  if (session.live) {
+    const key = `${session.projectSlug}/${session.sessionId}`;
+    const sessionModel = model.sessionModels.get(key);
+    if (sessionModel) {
+      let subagentCount = 0;
+      let toolsRunning = 0;
+      for (const [source, agent] of sessionModel.agents) {
+        if (source !== 'main') subagentCount += 1;
+        toolsRunning += agent.runningTools;
+      }
+      const countsLine = el('div', 'card-counts');
+      countsLine.appendChild(text(`${subagentCount} subagents · ${toolsRunning} tools running`));
+      card.appendChild(countsLine);
+
+      const lastTool = model.lastTool.get(key);
+      if (lastTool) {
+        const activity = el('div', 'card-activity');
+        const dotWrap = el('span', `chip status-${lastTool.status}`);
+        dotWrap.appendChild(el('span', 'chip-dot'));
+        activity.appendChild(dotWrap);
+
+        const nameSpan = el('span', 'card-activity-name');
+        nameSpan.appendChild(text(lastTool.name == null ? '(unknown tool)' : lastTool.name));
+        activity.appendChild(nameSpan);
+
+        const summarySpan = el('span', 'card-activity-summary');
+        summarySpan.appendChild(text(summarizeInput(lastTool.name, lastTool.input)));
+        activity.appendChild(summarySpan);
+
+        card.appendChild(activity);
+      }
+
+      // Running subagents nest directly under whoever called them.
+      const subagents = runningSubagentTree(sessionModel);
+      if (subagents.length > 0) {
+        card.appendChild(buildSubagentList(subagents, false));
+      }
+    }
+  }
+
+  const activate = () => onSelect(session.projectSlug, session.sessionId);
+  card.addEventListener('click', activate);
+  card.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      activate();
+    }
+  });
+
+  return card;
+}
+
+function buildHistoryEntry(session, onSelect, nowMs) {
+  const entry = el('div', 'history-entry');
+  entry.setAttribute('role', 'button');
+  entry.setAttribute('tabindex', '0');
+
+  const titleEl = el('div', 'history-entry-title');
+  titleEl.appendChild(text(session.title));
+  entry.appendChild(titleEl);
+
+  const metaEl = el('div', 'history-entry-meta');
+  metaEl.appendChild(text(`${relativeTime(session.mtimeMs, nowMs)} · ${session.cwd}`));
+  entry.appendChild(metaEl);
+
+  const activate = () => onSelect(session.projectSlug, session.sessionId);
+  entry.addEventListener('click', activate);
+  entry.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      activate();
+    }
+  });
+
+  return entry;
+}
+
+function buildHistoryPanel(sessions, onSelect, nowMs) {
+  const panel = el('div', 'overview-history');
+  const heading = el('h2', 'overview-sidebar-heading');
+  heading.appendChild(text('History'));
+  panel.appendChild(heading);
+
+  if (sessions.length === 0) {
+    const empty = el('p', 'picker-empty');
+    empty.appendChild(text('No history.'));
+    panel.appendChild(empty);
+    return panel;
+  }
+
+  for (const group of groupSessionsByDate(sessions, nowMs)) {
+    const groupEl = el('div', 'history-group');
+    const label = el('div', 'history-group-label');
+    label.appendChild(text(group.label));
+    groupEl.appendChild(label);
+    for (const session of group.sessions) {
+      groupEl.appendChild(buildHistoryEntry(session, onSelect, nowMs));
+    }
+    panel.appendChild(groupEl);
+  }
+  return panel;
+}
+
+/**
+ * Render the overview dashboard into `container`: a top bar with two stat
+ * tiles, a left date-grouped history list of non-live sessions, a grid of
+ * live-session cards, and a skill-usage sidebar. A full
+ * rebuild each call, like the Phase 1 picker it replaces. Every
+ * session/event-derived string goes through textContent; static chrome
+ * may use literal strings.
+ * @param {HTMLElement} container
+ * @param {object} model an overview model (see createOverviewModel)
+ * @param {(slug:string, sessionId:string) => void} onSelect
+ * @param {{overrides: object, storage: object|null}} [glowState] held by the
+ *   caller across repeated renders so overrides survive this view's full
+ *   rebuild-per-call pattern; defaults to a fresh load from
+ *   `window.localStorage` when omitted (e.g. direct test calls).
+ */
+export function renderOverview(container, model, onSelect, glowState) {
+  clearChildren(container);
+  const nowMs = Date.now();
+  const glowOverrides = glowState && glowState.overrides ? glowState.overrides : loadGlowOverrides(glowStorageOf());
+  const glowStorage = glowState && 'storage' in glowState ? glowState.storage : glowStorageOf();
+  const glowCtx = { overrides: glowOverrides, storage: glowStorage, registry: new Map() };
+
+  const body = el('div', 'overview-body');
+
+  const sessions = Array.isArray(model.sessions) ? model.sessions : [];
+  const liveSessions = sessions.filter((s) => s && s.live === true);
+  const historySessions = sessions.filter((s) => s && s.live !== true);
+
+  // Far left, edge-docked: everything not live, as a compact date-grouped
+  // history list.
+  body.appendChild(buildHistoryPanel(historySessions, onSelect, nowMs));
+
+  // Center column: heading + stat tiles on top, then live-session cards.
+  const mainCol = el('div', 'overview-main');
+
+  const topbar = el('div', 'overview-topbar');
   const heading = el('h1', 'picker-heading');
   heading.appendChild(text('Sessions'));
-  container.appendChild(heading);
+  topbar.appendChild(heading);
+  topbar.appendChild(buildStatTile(liveSessionCount(model), 'live sessions'));
+  topbar.appendChild(buildStatTile(runningAgentCount(model), 'subagents running'));
+  mainCol.appendChild(topbar);
 
-  if (!Array.isArray(sessions) || sessions.length === 0) {
+  const grid = el('div', 'overview-grid');
+  if (liveSessions.length === 0) {
     const empty = el('p', 'picker-empty');
-    empty.appendChild(text('No sessions found.'));
-    container.appendChild(empty);
-    return;
-  }
-
-  const list = el('div', 'picker-list');
-  for (const session of sessions) {
-    const row = el('div', 'picker-row');
-    row.setAttribute('role', 'button');
-    row.setAttribute('tabindex', '0');
-
-    const main = el('div', 'picker-row-main');
-    const titleLine = el('div', 'picker-row-title');
-    titleLine.appendChild(text(session.title));
-    if (session.live) {
-      const badge = el('span', 'live-badge');
-      badge.appendChild(text('LIVE'));
-      titleLine.appendChild(badge);
+    empty.appendChild(text('No live sessions.'));
+    grid.appendChild(empty);
+  } else {
+    for (const session of liveSessions) {
+      grid.appendChild(buildSessionCard(session, model, onSelect, nowMs));
     }
-    main.appendChild(titleLine);
-
-    const cwdLine = el('div', 'picker-row-cwd');
-    cwdLine.appendChild(text(session.cwd));
-    main.appendChild(cwdLine);
-
-    row.appendChild(main);
-
-    const meta = el('div', 'picker-row-meta');
-    const time = el('span', 'picker-row-time');
-    time.appendChild(text(relativeTime(session.mtimeMs, nowMs)));
-    const size = el('span', 'picker-row-size');
-    size.appendChild(text(formatBytes(session.sizeBytes)));
-    meta.appendChild(time);
-    meta.appendChild(size);
-    row.appendChild(meta);
-
-    const activate = () => onSelect(session.projectSlug, session.sessionId);
-    row.addEventListener('click', activate);
-    row.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        activate();
-      }
-    });
-
-    list.appendChild(row);
   }
-  container.appendChild(list);
+  mainCol.appendChild(grid);
+  body.appendChild(mainCol);
+
+  const sidebar = el('div', 'overview-sidebar');
+  const sidebarHeading = el('h2', 'overview-sidebar-heading');
+  sidebarHeading.appendChild(text('Skills'));
+  sidebar.appendChild(sidebarHeading);
+
+  const skills = skillCountsSorted(model);
+  if (skills.length === 0) {
+    const empty = el('p', 'picker-empty');
+    empty.appendChild(text('No skills.'));
+    sidebar.appendChild(empty);
+  } else {
+    for (const [name, count] of skills) {
+      const row = el('div', `skill-row${count === 0 ? ' skill-row-unused' : ''}`);
+      const { dot: glowDotEl, swatch: glowSwatchEl } = buildGlowControl();
+      glowDotEl.addEventListener('click', (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        cycleGlow(glowCtx, 'skill', name);
+      });
+      row.appendChild(glowDotEl);
+      applyGlow(glowCtx.registry, row, 'skill', name, glowCtx.overrides);
+      applyGlow(glowCtx.registry, glowSwatchEl, 'skill', name, glowCtx.overrides);
+
+      const nameEl = el('span', 'skill-row-name');
+      nameEl.appendChild(text(name));
+      const countEl = el('span', 'skill-row-count');
+      countEl.appendChild(text(String(count)));
+      row.appendChild(nameEl);
+      row.appendChild(countEl);
+      sidebar.appendChild(row);
+    }
+  }
+  body.appendChild(sidebar);
+
+  container.appendChild(body);
 }
 
 function toolAccent(name) {
   return TOOL_ACCENTS[name] || null;
 }
 
-function buildToolChip(item, onSelect) {
+function chipSkillName(item) {
+  return typeof item.input?.skill === 'string' && item.input.skill !== '' ? item.input.skill : null;
+}
+
+function buildToolChip(item, onSelect, glowCtx) {
   const chip = el('div', `chip chip-tool status-${item.status}`);
   const key = item.toolUseId == null ? '' : String(item.toolUseId);
   chip.dataset.toolUseId = key;
@@ -491,6 +1057,11 @@ function buildToolChip(item, onSelect) {
 
   const accent = toolAccent(item.name);
   if (accent) chip.classList.add(accent.className);
+
+  if (item.name === 'Skill' && glowCtx) {
+    const skillName = chipSkillName(item);
+    if (skillName) applyGlow(glowCtx.registry, chip, 'skill', skillName, glowCtx.overrides);
+  }
 
   const dot = el('span', 'chip-dot');
   chip.appendChild(dot);
@@ -511,10 +1082,18 @@ function buildToolChip(item, onSelect) {
   return chip;
 }
 
-function patchToolChip(chip, item) {
+function patchToolChip(chip, item, glowCtx) {
   chip.className = `chip chip-tool status-${item.status}`;
   const accent = toolAccent(item.name);
   if (accent) chip.classList.add(accent.className);
+
+  // patchToolChip overwrites className wholesale on every tool_end -- a
+  // skill chip's glow class must be re-applied here or it vanishes the
+  // moment its tool completes.
+  if (item.name === 'Skill' && glowCtx) {
+    const skillName = chipSkillName(item);
+    if (skillName) applyGlow(glowCtx.registry, chip, 'skill', skillName, glowCtx.overrides);
+  }
 }
 
 /**
@@ -525,7 +1104,7 @@ function patchToolChip(chip, item) {
  * @param {(key:string) => void} [onSelect] called with the item's stable key on click
  * @returns {{node: Node, chip: Node|null}}
  */
-function buildEntryNode(item, onSelect) {
+function buildEntryNode(item, onSelect, glowCtx) {
   if (item.kind === 'prompt') {
     const block = el('blockquote', 'entry entry-prompt');
     const key = item.uuid == null ? '' : String(item.uuid);
@@ -544,7 +1123,7 @@ function buildEntryNode(item, onSelect) {
   }
   // tool
   const wrap = el('div', 'entry entry-tool');
-  const chip = buildToolChip(item, onSelect);
+  const chip = buildToolChip(item, onSelect, glowCtx);
   wrap.appendChild(chip);
   return { node: wrap, chip };
 }
@@ -558,9 +1137,10 @@ function buildEntryNode(item, onSelect) {
  * @param {string|null} sessionTitle
  * @param {(key:string) => void} [onSelect] called with the agent's key when its info button is clicked
  * @param {(source:string) => void} [onToggle] called when the header is clicked to expand/collapse
+ * @param {object} [glowCtx] {registry, overrides, storage} for the header's glow color + cycle control
  * @returns {object}
  */
-function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect, onToggle) {
+function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect, onToggle, glowCtx) {
   let entry = columnIndex.get(source);
   if (entry) return entry;
 
@@ -588,9 +1168,11 @@ function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect,
 
   const statusRow = el('div', 'agent-header-status');
   const dotEl = el('span', 'agent-dot');
+  const { dot: glowDotEl, swatch: glowSwatchEl } = buildGlowControl();
   const durationEl = el('span', 'agent-duration');
   const countEl = el('span', 'agent-item-count');
   statusRow.appendChild(dotEl);
+  statusRow.appendChild(glowDotEl);
   statusRow.appendChild(durationEl);
   statusRow.appendChild(countEl);
 
@@ -614,22 +1196,54 @@ function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect,
 
   board.appendChild(columnEl);
 
-  entry = { columnEl, headerEl, nameEl, descEl, listEl, chevronEl, dotEl, durationEl, countEl, expanded: false, itemNodes: new Map() };
+  entry = {
+    columnEl,
+    headerEl,
+    nameEl,
+    descEl,
+    listEl,
+    chevronEl,
+    dotEl,
+    durationEl,
+    countEl,
+    expanded: false,
+    itemNodes: new Map(),
+    glowDotEl,
+    glowSwatchEl,
+    glowKindName: null,
+  };
   columnIndex.set(source, entry);
-  updateColumnHeader(entry, source, agent, sessionTitle);
+
+  if (glowCtx) {
+    glowDotEl.addEventListener('click', (ev) => {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      if (entry.glowKindName) cycleGlow(glowCtx, 'agent', entry.glowKindName);
+    });
+  }
+
+  updateColumnHeader(entry, source, agent, sessionTitle, glowCtx);
   updateColumnStatus(entry, agent, Date.now());
   return entry;
 }
 
-function updateColumnHeader(entry, source, agent, sessionTitle) {
+function updateColumnHeader(entry, source, agent, sessionTitle, glowCtx) {
   clearChildren(entry.nameEl);
   clearChildren(entry.descEl);
+  let glowName;
   if (source === 'main') {
     entry.nameEl.appendChild(text('Main agent'));
     entry.descEl.appendChild(text(sessionTitle || ''));
+    glowName = 'main';
   } else {
-    entry.nameEl.appendChild(text(agent.agentType || 'agent'));
-    entry.descEl.appendChild(text(agent.description || ''));
+    const agentType = (agent && agent.agentType) || 'agent';
+    entry.nameEl.appendChild(text(agentType));
+    entry.descEl.appendChild(text((agent && agent.description) || ''));
+    glowName = agentType;
+  }
+  entry.glowKindName = glowName;
+  if (glowCtx) {
+    applyGlow(glowCtx.registry, entry.headerEl, 'agent', glowName, glowCtx.overrides);
+    if (entry.glowSwatchEl) applyGlow(glowCtx.registry, entry.glowSwatchEl, 'agent', glowName, glowCtx.overrides);
   }
 }
 
@@ -699,6 +1313,14 @@ export function mountSessionView(container) {
   const columnIndex = new Map();
   let selectedKey = null;
 
+  // Glow theming: overrides are read once per view mount and held for the
+  // lifetime of this controller; the registry maps 'kind:name' -> the set
+  // of live nodes currently showing that color, so cycling a color updates
+  // every node sharing it (header + its own swatch, or a skill chip) in
+  // one pass without a full re-render.
+  const glowStorage = glowStorageOf();
+  const glowCtx = { overrides: loadGlowOverrides(glowStorage), storage: glowStorage, registry: new Map() };
+
   function toggleColumn(source) {
     const entry = columnIndex.get(source);
     if (!entry) return;
@@ -711,7 +1333,7 @@ export function mountSessionView(container) {
 
   function column(source) {
     const agent = model.agents.get(source);
-    return ensureColumn(columnIndex, board, source, agent, model.title, openPane, toggleColumn);
+    return ensureColumn(columnIndex, board, source, agent, model.title, openPane, toggleColumn, glowCtx);
   }
 
   // Tick running-agent durations once a second; frozen (completed) agents
@@ -909,7 +1531,7 @@ export function mountSessionView(container) {
     clearChildren(titleEl);
     titleEl.appendChild(text(title || ''));
     const mainEntry = columnIndex.get('main');
-    if (mainEntry) updateColumnHeader(mainEntry, 'main', ensureAgent(model, 'main'), title);
+    if (mainEntry) updateColumnHeader(mainEntry, 'main', ensureAgent(model, 'main'), title, glowCtx);
   }
 
   function setStatus(state) {
@@ -930,7 +1552,7 @@ export function mountSessionView(container) {
     if (change.kind === 'spawn') {
       const agent = model.agents.get(change.source);
       const entry = column(change.source);
-      updateColumnHeader(entry, change.source, agent, model.title);
+      updateColumnHeader(entry, change.source, agent, model.title, glowCtx);
       updateColumnStatus(entry, agent, Date.now());
       scheduleRedrawEdges();
       return;
@@ -939,7 +1561,7 @@ export function mountSessionView(container) {
     if (change.kind === 'item') {
       const agent = model.agents.get(change.source);
       const entry = column(change.source);
-      const { node, chip } = buildEntryNode(change.item, openPane);
+      const { node, chip } = buildEntryNode(change.item, openPane, glowCtx);
       entry.listEl.appendChild(node);
       if (change.item.kind === 'tool' && chip) {
         entry.itemNodes.set(change.item.toolUseId, chip);
@@ -953,7 +1575,7 @@ export function mountSessionView(container) {
       const entry = columnIndex.get(change.source);
       if (entry) {
         const chipEl = entry.itemNodes.get(change.item.toolUseId);
-        if (chipEl) patchToolChip(chipEl, change.item);
+        if (chipEl) patchToolChip(chipEl, change.item, glowCtx);
         updateColumnStatus(entry, model.agents.get(change.source), Date.now());
       }
       // Live-update the open pane in place if it's showing this exact
@@ -967,6 +1589,7 @@ export function mountSessionView(container) {
 
   function destroy() {
     clearInterval(durationTimer);
+    glowCtx.registry.clear();
     board.removeEventListener('scroll', scheduleRedrawEdges);
     if (resizeHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('resize', resizeHandler);
@@ -992,15 +1615,42 @@ export function main() {
   const pickerEl = document.getElementById('picker');
   const sessionEl = document.getElementById('session');
 
-  let pickerTimer = null;
+  let overviewTimer = null;
+  let overviewStream = null;
+  let overviewModel = null;
+  let overviewDirty = false;
   let currentStream = null;
   let currentSessionController = null;
 
-  function stopPicker() {
-    if (pickerTimer !== null) {
-      clearInterval(pickerTimer);
-      pickerTimer = null;
+  function onSelectSession(slug, sessionId) {
+    window.location.hash = sessionHash(slug, sessionId);
+  }
+
+  // One-shot fetch of installed skills for the sidebar. Any failure (no
+  // fetch in the environment, network error, non-array body) yields [].
+  function fetchAvailableSkills() {
+    try {
+      if (typeof fetch !== 'function') return Promise.resolve([]);
+      return fetch('/api/skills')
+        .then((r) => (r && r.ok ? r.json() : []))
+        .then((names) => (Array.isArray(names) ? names : []))
+        .catch(() => []);
+    } catch {
+      return Promise.resolve([]);
     }
+  }
+
+  function stopOverview() {
+    if (overviewStream) {
+      overviewStream.close();
+      overviewStream = null;
+    }
+    if (overviewTimer !== null) {
+      clearInterval(overviewTimer);
+      overviewTimer = null;
+    }
+    overviewModel = null;
+    overviewDirty = false;
   }
 
   function stopStream() {
@@ -1014,31 +1664,54 @@ export function main() {
     }
   }
 
-  async function refreshPicker() {
-    let sessions;
-    try {
-      const res = await fetch('/api/sessions');
-      sessions = await res.json();
-    } catch {
-      sessions = [];
-    }
-    renderPicker(pickerEl, sessions, (slug, sessionId) => {
-      window.location.hash = sessionHash(slug, sessionId);
-    }, Date.now());
-  }
-
-  function showPicker() {
+  function showOverview() {
+    stopOverview();
     stopStream();
     sessionEl.hidden = true;
     pickerEl.hidden = false;
-    refreshPicker();
-    if (pickerTimer === null) {
-      pickerTimer = setInterval(refreshPicker, 5000);
-    }
+
+    overviewModel = createOverviewModel();
+    overviewDirty = false;
+
+    const modelRef = overviewModel;
+    fetchAvailableSkills().then((names) => {
+      // The overview may have been torn down (or remounted fresh) while the
+      // fetch was in flight -- only apply to the model it was started for.
+      if (overviewModel !== modelRef) return;
+      modelRef.availableSkills = names;
+      overviewDirty = true;
+    });
+    // Overrides are read once per view mount (not once per render call --
+    // the overview re-renders on a coalesced dirty tick) and held for this
+    // mount's lifetime so a color chosen mid-session survives every
+    // subsequent full rebuild.
+    const glowState = { overrides: loadGlowOverrides(glowStorageOf()), storage: glowStorageOf() };
+    renderOverview(pickerEl, overviewModel, onSelectSession, glowState);
+
+    const source = new EventSource('/api/overview');
+    overviewStream = source;
+    source.onmessage = (msg) => {
+      let ev;
+      try {
+        ev = JSON.parse(msg.data);
+      } catch {
+        return;
+      }
+      const change = applyOverviewEvent(overviewModel, ev);
+      if (change) overviewDirty = true;
+    };
+
+    // Busy sessions can emit many events per second; coalesce into a
+    // single re-render per tick rather than rendering per event.
+    overviewTimer = setInterval(() => {
+      if (!overviewDirty) return;
+      overviewDirty = false;
+      renderOverview(pickerEl, overviewModel, onSelectSession, glowState);
+    }, 1000);
   }
 
   function showSession(slug, sessionId) {
-    stopPicker();
+    stopOverview();
     stopStream();
     pickerEl.hidden = true;
     sessionEl.hidden = false;
@@ -1068,7 +1741,7 @@ export function main() {
     if (parsed.name === 'session') {
       showSession(parsed.slug, parsed.sessionId);
     } else {
-      showPicker();
+      showOverview();
     }
   }
 
