@@ -7,12 +7,13 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promises as fsp } from 'node:fs';
+import { promises as fsp, unlinkSync } from 'node:fs';
 
 import { listSessions } from './lib/sessions.js';
 import { listSkills } from './lib/skills.js';
 import { createSessionTailer } from './lib/tailer.js';
 import { createOverviewAggregator } from './lib/overview.js';
+import { writeState, stateFilePath } from './lib/state.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -246,6 +247,11 @@ function requestListener(projectsDir, skillsDir, getActiveStreams, incStreams, d
       return;
     }
 
+    if (pathname === '/api/health') {
+      sendJson(res, 200, { ok: true, app: 'visualize-claude-code', pid: process.pid });
+      return;
+    }
+
     if (pathname.startsWith('/api/')) {
       sendJson(res, 404, { error: 'not found' });
       return;
@@ -297,6 +303,19 @@ export function startServer({
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startServer({}).then(({ port }) => {
+    writeState({ port, pid: process.pid });
     console.log(`listening on http://localhost:${port}`);
   });
+
+  function cleanupStateAndExit() {
+    try {
+      unlinkSync(stateFilePath());
+    } catch {
+      // best-effort: nothing to clean up, or already gone.
+    }
+    process.exit(0);
+  }
+
+  process.on('SIGINT', cleanupStateAndExit);
+  process.on('SIGTERM', cleanupStateAndExit);
 }

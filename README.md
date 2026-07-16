@@ -54,7 +54,7 @@ The server binds `127.0.0.1` only — your transcripts are never reachable from 
 ## Test it
 
 ```sh
-make test           # full suite: 67 tests, must exit cleanly
+make test           # full suite: 76 tests, must exit cleanly
 make check          # syntax-gate public/app.js only
 ```
 
