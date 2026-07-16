@@ -90,5 +90,4 @@ via `textContent` (transcripts are untrusted text); the parser does no I/O; the 
 validates every path parameter and resolves static paths inside `public/` only; a session
 is "live" when its transcript changed in the last 30 seconds.
 
-See `CONVENTIONS.md` for the full anchored conventions document, and `docs/prompts/` for
-the implementation prompt series this was built from.
+See `CONVENTIONS.md` for the full anchored conventions document.
