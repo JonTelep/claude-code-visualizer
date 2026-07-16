@@ -13,6 +13,14 @@
   --ok: #3fb950;
   --error: #f85149;
   --running: #d29922;
+  --glow-0: #5b9dff;
+  --glow-1: #c792ea;
+  --glow-2: #4ec9a0;
+  --glow-3: #e3b341;
+  --glow-4: #56d4dd;
+  --glow-5: #ff7eb6;
+  --glow-6: #f0883e;
+  --glow-7: #a5d659;
 }
 
 * {
@@ -478,16 +486,8 @@ a {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-.chip-skill {
-  border-color: var(--accent-skill);
-}
-
 .chip-skill .chip-label {
   color: var(--accent-skill);
-}
-
-.chip-agent {
-  border-color: var(--accent-agent);
 }
 
 .chip-agent .chip-label {
@@ -499,6 +499,93 @@ a {
 .entry-prompt,
 .entry-assistant-text {
   cursor: pointer;
+}
+
+/* ---------------- Glow theme ---------------- */
+
+.glow-0 {
+  border-color: var(--glow-0);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--glow-0) 30%, transparent);
+}
+
+.glow-1 {
+  border-color: var(--glow-1);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--glow-1) 30%, transparent);
+}
+
+.glow-2 {
+  border-color: var(--glow-2);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--glow-2) 30%, transparent);
+}
+
+.glow-3 {
+  border-color: var(--glow-3);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--glow-3) 30%, transparent);
+}
+
+.glow-4 {
+  border-color: var(--glow-4);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--glow-4) 30%, transparent);
+}
+
+.glow-5 {
+  border-color: var(--glow-5);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--glow-5) 30%, transparent);
+}
+
+.glow-6 {
+  border-color: var(--glow-6);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--glow-6) 30%, transparent);
+}
+
+.glow-7 {
+  border-color: var(--glow-7);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--glow-7) 30%, transparent);
+}
+
+/* Chrome for the cycle control: a small round button holding a color
+   swatch. Exempt from the glow-N two-property rule -- these are structural/
+   fill styles, not glow rules, and are deliberately excluded by the [0-7]
+   in the invariant's grep pattern. */
+.glow-dot {
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.glow-swatch {
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--text-dim);
+}
+
+.glow-swatch.glow-0 { background: var(--glow-0); }
+.glow-swatch.glow-1 { background: var(--glow-1); }
+.glow-swatch.glow-2 { background: var(--glow-2); }
+.glow-swatch.glow-3 { background: var(--glow-3); }
+.glow-swatch.glow-4 { background: var(--glow-4); }
+.glow-swatch.glow-5 { background: var(--glow-5); }
+.glow-swatch.glow-6 { background: var(--glow-6); }
+.glow-swatch.glow-7 { background: var(--glow-7); }
+
+@media (prefers-reduced-motion: reduce) {
+  .live-badge,
+  .agent-dot-running,
+  .chip.status-running .chip-dot {
+    animation: none;
+  }
 }
 
 /* ---------------- Detail pane ---------------- */

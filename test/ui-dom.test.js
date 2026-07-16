@@ -397,6 +397,163 @@ test('ui-dom: re-entering the overview via a picker -> picker hash change does n
   }
 });
 
+test('ui-dom: agent headers and skill chips glow deterministically, survive tool_end, cycle on click (with real stopPropagation), persist to localStorage, and reload on remount', async () => {
+  const stub = installDomStub({
+    sessionsResponse: [
+      {
+        projectSlug: SLUG,
+        sessionId: SESSION_ID,
+        title: 'Fix the flaky login test',
+        cwd: '/home/user/demo',
+        mtimeMs: Date.now(),
+        sizeBytes: 512,
+        live: true,
+      },
+    ],
+  });
+
+  try {
+    setUpDocument(stub);
+    const mod = await import(`../public/app.js?t=${Date.now()}-glow`);
+
+    mod.main();
+    await tick(3);
+
+    stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
+    await tick(3);
+
+    const source = StubEventSource.instances[StubEventSource.instances.length - 1];
+    source.triggerOpen();
+
+    // agent_spawn for a subagent typed 'Explore', then a Skill tool_start
+    // on it carrying input.skill:'dataviz'.
+    source.emit({
+      type: 'agent_spawn',
+      agentId: 'agent-explore-1',
+      agentType: 'Explore',
+      description: 'look around',
+      parentToolUseId: 'toolu_spawn_1',
+    });
+    source.emit({
+      type: 'tool_start',
+      source: 'agent-explore-1',
+      ts: '2024-01-01T00:00:00.000Z',
+      toolUseId: 'toolu_skill_glow',
+      name: 'Skill',
+      input: { skill: 'dataviz' },
+    });
+
+    const sessionDiv = stub.document.getElementById('session');
+    const columns = sessionDiv.querySelectorAll('.agent-column');
+    const subColumn = columns.find((c) => c.dataset.source === 'agent-explore-1');
+    assert.ok(subColumn, 'expected the Explore subagent column to exist');
+
+    const header = subColumn.querySelector('.agent-header');
+    const chip = subColumn.querySelector('.chip-tool');
+    assert.ok(chip, 'expected the Skill chip to have rendered');
+
+    function glowClassesOf(node) {
+      return node.className.split(/\s+/).filter((c) => /^glow-[0-7]$/.test(c));
+    }
+
+    const expectedAgentGlow = `glow-${mod.glowIndex('agent', 'Explore', { agent: {}, skill: {} })}`;
+    const expectedSkillGlow = `glow-${mod.glowIndex('skill', 'dataviz', { agent: {}, skill: {} })}`;
+
+    const headerGlowClasses = glowClassesOf(header);
+    assert.equal(headerGlowClasses.length, 1, 'header should carry exactly one glow-N class');
+    assert.equal(headerGlowClasses[0], expectedAgentGlow);
+
+    const chipGlowClasses = glowClassesOf(chip);
+    assert.equal(chipGlowClasses.length, 1, 'skill chip should carry exactly one glow-N class');
+    assert.equal(chipGlowClasses[0], expectedSkillGlow);
+
+    // Complete the tool -- patchToolChip must re-apply the glow class, or
+    // it vanishes the moment the tool finishes.
+    source.emit({
+      type: 'tool_end',
+      source: 'agent-explore-1',
+      ts: '2024-01-01T00:00:05.000Z',
+      toolUseId: 'toolu_skill_glow',
+      name: 'Skill',
+      isError: false,
+      result: 'done',
+    });
+    const chipGlowAfterEnd = glowClassesOf(chip);
+    assert.equal(chipGlowAfterEnd.length, 1, 'skill chip must still carry exactly one glow-N class after tool_end');
+    assert.equal(chipGlowAfterEnd[0], expectedSkillGlow, 'the glow color must be unchanged by tool_end');
+
+    // Click the header's glow-dot: must cycle the color, must NOT toggle
+    // the column's collapsed state (stopPropagation), and must persist
+    // the override to localStorage.
+    const glowDot = header.querySelector('.glow-dot');
+    assert.ok(glowDot, 'expected a glow-dot cycle control in the header');
+    assert.ok(subColumn.classList.contains('collapsed'), 'column starts collapsed');
+
+    const oldIdx = Number(expectedAgentGlow.slice('glow-'.length));
+    const expectedNextIdx = (oldIdx + 1) % 8;
+
+    glowDot.dispatchEvent('click', {});
+
+    const headerGlowAfterCycle = glowClassesOf(header);
+    assert.equal(headerGlowAfterCycle.length, 1, 'exactly one glow-N class after cycling, not two');
+    assert.equal(headerGlowAfterCycle[0], `glow-${expectedNextIdx}`, 'clicking the dot must advance the color by one, mod 8');
+    assert.ok(subColumn.classList.contains('collapsed'), 'clicking the glow-dot must not toggle the column (stopPropagation)');
+
+    const stored = stub.localStorage.getItem('vcc.glowOverrides');
+    assert.ok(stored, 'the override must be persisted to localStorage');
+    const parsedStored = JSON.parse(stored);
+    assert.equal(parsedStored.agent.Explore, expectedNextIdx);
+
+    // Positive control: clicking the header itself (not the dot) DOES
+    // toggle the column -- proves the stub's bubbling path is live, so the
+    // negative assertion above actually means something.
+    header.dispatchEvent('click', {});
+    assert.ok(subColumn.classList.contains('expanded'), 'clicking the header itself must expand the column');
+    header.dispatchEvent('click', {});
+    assert.ok(subColumn.classList.contains('collapsed'), 'second header click collapses again');
+
+    // Destroy and remount with the same stub storage: the override must
+    // still apply via the real load path (loadGlowOverrides(window.localStorage)
+    // on the fresh mount), not a shared in-memory variable.
+    stub.window.location.hash = '#/';
+    await tick(3);
+    stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
+    await tick(3);
+
+    const source2 = StubEventSource.instances[StubEventSource.instances.length - 1];
+    source2.triggerOpen();
+    source2.emit({
+      type: 'agent_spawn',
+      agentId: 'agent-explore-1',
+      agentType: 'Explore',
+      description: 'look around',
+      parentToolUseId: 'toolu_spawn_1',
+    });
+    source2.emit({
+      type: 'tool_start',
+      source: 'agent-explore-1',
+      ts: '2024-01-01T00:00:00.000Z',
+      toolUseId: 'toolu_x',
+      name: 'Bash',
+      input: { command: 'echo hi' },
+    });
+
+    const sessionDiv2 = stub.document.getElementById('session');
+    const columns2 = sessionDiv2.querySelectorAll('.agent-column');
+    const subColumn2 = columns2.find((c) => c.dataset.source === 'agent-explore-1');
+    const header2 = subColumn2.querySelector('.agent-header');
+    const header2Glow = glowClassesOf(header2);
+    assert.equal(header2Glow.length, 1);
+    assert.equal(
+      header2Glow[0],
+      `glow-${expectedNextIdx}`,
+      'the overridden color must persist through a real remount reading window.localStorage, not an in-memory variable'
+    );
+  } finally {
+    stub.restore();
+  }
+});
+
 test('ui-dom: renderOverview shows two cards, one live badge, correct stat tiles, a skill row, live-only activity, and click selection', async () => {
   const stub = installDomStub();
 

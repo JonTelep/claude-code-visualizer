@@ -124,8 +124,18 @@ class StubNode {
   }
 
   dispatchEvent(type, eventObj = {}) {
-    const list = this._listeners.get(type) || [];
-    for (const handler of list.slice()) handler(eventObj);
+    if (typeof eventObj.stopPropagation !== 'function') {
+      eventObj.stopPropagation = () => {
+        eventObj._propagationStopped = true;
+      };
+    }
+    let node = this;
+    while (node) {
+      const list = node._listeners.get(type) || [];
+      for (const handler of list.slice()) handler(eventObj);
+      if (eventObj._propagationStopped) break;
+      node = node.parentNode;
+    }
   }
 
   getBoundingClientRect() {
@@ -193,6 +203,32 @@ class StubDocument {
 }
 
 /**
+ * Minimal Map-backed localStorage stub (getItem/setItem/removeItem/clear),
+ * string-keyed and string-valued like the real thing.
+ */
+class StubLocalStorage {
+  constructor() {
+    this._map = new Map();
+  }
+
+  getItem(key) {
+    return this._map.has(key) ? this._map.get(key) : null;
+  }
+
+  setItem(key, value) {
+    this._map.set(String(key), String(value));
+  }
+
+  removeItem(key) {
+    this._map.delete(key);
+  }
+
+  clear() {
+    this._map.clear();
+  }
+}
+
+/**
  * Stub EventSource. Test-controlled: construction is recorded, close()
  * flips `.closed` and is counted, and the test can push frames in by
  * calling `.emit(data)` / `.triggerOpen()` / `.triggerError()`.
@@ -240,10 +276,12 @@ StubEventSource.closeCount = 0;
  */
 export function installDomStub(opts = {}) {
   const document = new StubDocument();
+  const localStorage = new StubLocalStorage();
 
   const hashState = { value: '' };
   const windowListeners = new Map();
   const window = {
+    localStorage,
     get location() {
       return {
         get hash() {
@@ -322,6 +360,7 @@ export function installDomStub(opts = {}) {
   return {
     document,
     window,
+    localStorage,
     EventSource: StubEventSource,
     fetchCalls,
     setSessionsResponse(next) {

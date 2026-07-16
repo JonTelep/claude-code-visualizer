@@ -508,6 +508,83 @@ export function skillCountsSorted(model) {
 }
 
 // ---------------------------------------------------------------------
+// Pure: glow theming -- deterministic color assignment + persistence
+// ---------------------------------------------------------------------
+
+/**
+ * Standard 32-bit FNV-1a hash over a string's UTF-16 code units.
+ * @param {string} str
+ * @returns {number} unsigned 32-bit hash
+ */
+export function fnv1a32(str) {
+  const s = String(str);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < s.length; i += 1) {
+    hash ^= s.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Resolve the palette index (0-7) for a given agent type or skill name.
+ * An integer 0-7 override wins; otherwise the index is a deterministic
+ * hash of `${kind}:${name}` so the same name always lands on the same
+ * color across views/reloads absent an override.
+ * @param {'agent'|'skill'} kind
+ * @param {string} name
+ * @param {{agent?: object, skill?: object}} [overrides]
+ * @returns {number} 0-7
+ */
+export function glowIndex(kind, name, overrides) {
+  const override = overrides && overrides[kind] ? overrides[kind][name] : undefined;
+  if (Number.isInteger(override) && override >= 0 && override <= 7) return override;
+  return fnv1a32(`${kind}:${name}`) % 8;
+}
+
+const GLOW_STORAGE_KEY = 'vcc.glowOverrides';
+
+function emptyGlowOverrides() {
+  return { agent: {}, skill: {} };
+}
+
+/**
+ * Load persisted glow color overrides. Never throws: missing key,
+ * unparsable JSON, a wrong-shaped value, or a throwing storage (localStorage
+ * can throw in private browsing modes) all fall back to the empty shape.
+ * @param {{getItem: (key:string) => string|null}|null|undefined} storage
+ * @returns {{agent: object, skill: object}}
+ */
+export function loadGlowOverrides(storage) {
+  try {
+    if (!storage || typeof storage.getItem !== 'function') return emptyGlowOverrides();
+    const raw = storage.getItem(GLOW_STORAGE_KEY);
+    if (typeof raw !== 'string') return emptyGlowOverrides();
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return emptyGlowOverrides();
+    const agent = parsed.agent && typeof parsed.agent === 'object' ? parsed.agent : {};
+    const skill = parsed.skill && typeof parsed.skill === 'object' ? parsed.skill : {};
+    return { agent, skill };
+  } catch {
+    return emptyGlowOverrides();
+  }
+}
+
+/**
+ * Persist glow color overrides. Never throws.
+ * @param {{setItem: (key:string, value:string) => void}|null|undefined} storage
+ * @param {{agent: object, skill: object}} overrides
+ */
+export function saveGlowOverrides(storage, overrides) {
+  try {
+    if (!storage || typeof storage.setItem !== 'function') return;
+    storage.setItem(GLOW_STORAGE_KEY, JSON.stringify(overrides));
+  } catch {
+    // localStorage can throw (e.g. private browsing, quota) -- never propagate.
+  }
+}
+
+// ---------------------------------------------------------------------
 // DOM layer -- everything below touches document/window, but only ever
 // from inside functions, never at module-evaluation time.
 // ---------------------------------------------------------------------
@@ -529,6 +606,75 @@ function el(tag, className) {
 
 function text(str) {
   return document.createTextNode(str == null ? '' : String(str));
+}
+
+// ---------------- Glow theming: DOM wiring ----------------
+//
+// `applyGlow` strips any existing `glow-N` class from a node (by parsing
+// `className`, never `classList` -- the stub's classList has no iteration
+// API) and adds the current one, registering the node under `kind:name` so
+// `cycleGlow` can update every node sharing that key in one pass. Note the
+// strip predicate matches exactly `glow-0`..`glow-7`, not any `glow-`
+// prefix: a couple of nodes (the cycle button's swatch) permanently carry
+// the chrome classes `glow-dot`/`glow-swatch`, which also start with
+// "glow-" -- a naive prefix strip would erase those every time the color
+// is reapplied.
+
+function stripGlowClasses(className) {
+  return (className || '')
+    .split(/\s+/)
+    .filter((c) => c && !/^glow-[0-7]$/.test(c));
+}
+
+function applyGlow(registry, node, kind, name, overrides) {
+  const idx = glowIndex(kind, name, overrides);
+  const classes = stripGlowClasses(node.className);
+  classes.push(`glow-${idx}`);
+  node.className = classes.join(' ');
+  const key = `${kind}:${name}`;
+  let set = registry.get(key);
+  if (!set) {
+    set = new Set();
+    registry.set(key, set);
+  }
+  set.add(node);
+  return idx;
+}
+
+function cycleGlow(glowCtx, kind, name) {
+  const { overrides, storage, registry } = glowCtx;
+  const current = glowIndex(kind, name, overrides);
+  const next = (current + 1) % 8;
+  if (!overrides[kind] || typeof overrides[kind] !== 'object') overrides[kind] = {};
+  overrides[kind][name] = next;
+  saveGlowOverrides(storage, overrides);
+  const set = registry.get(`${kind}:${name}`);
+  if (set) {
+    for (const node of set) applyGlow(registry, node, kind, name, overrides);
+  }
+}
+
+/**
+ * Build the small round cycle-color control: a `<button class="glow-dot">`
+ * holding a `<span class="glow-swatch">` that carries the current
+ * `glow-N` class (its background comes from a compound CSS rule,
+ * `.glow-swatch.glow-N`). Caller wires the click handler and calls
+ * `applyGlow` on the returned `swatch` (registered under the same key as
+ * whatever else glows for that name, so cycling updates both together).
+ * @returns {{dot: Node, swatch: Node}}
+ */
+function buildGlowControl() {
+  const dot = document.createElement('button');
+  dot.type = 'button';
+  dot.className = 'glow-dot';
+  dot.setAttribute('aria-label', 'Change color');
+  const swatch = el('span', 'glow-swatch');
+  dot.appendChild(swatch);
+  return { dot, swatch };
+}
+
+function glowStorageOf() {
+  return typeof window !== 'undefined' && window.localStorage ? window.localStorage : null;
 }
 
 function buildStatTile(value, label) {
@@ -619,10 +765,17 @@ function buildSessionCard(session, model, onSelect, nowMs) {
  * @param {HTMLElement} container
  * @param {object} model an overview model (see createOverviewModel)
  * @param {(slug:string, sessionId:string) => void} onSelect
+ * @param {{overrides: object, storage: object|null}} [glowState] held by the
+ *   caller across repeated renders so overrides survive this view's full
+ *   rebuild-per-call pattern; defaults to a fresh load from
+ *   `window.localStorage` when omitted (e.g. direct test calls).
  */
-export function renderOverview(container, model, onSelect) {
+export function renderOverview(container, model, onSelect, glowState) {
   clearChildren(container);
   const nowMs = Date.now();
+  const glowOverrides = glowState && glowState.overrides ? glowState.overrides : loadGlowOverrides(glowStorageOf());
+  const glowStorage = glowState && 'storage' in glowState ? glowState.storage : glowStorageOf();
+  const glowCtx = { overrides: glowOverrides, storage: glowStorage, registry: new Map() };
 
   const topbar = el('div', 'overview-topbar');
   const heading = el('h1', 'picker-heading');
@@ -660,6 +813,15 @@ export function renderOverview(container, model, onSelect) {
   } else {
     for (const [name, count] of skills) {
       const row = el('div', 'skill-row');
+      const { dot: glowDotEl, swatch: glowSwatchEl } = buildGlowControl();
+      glowDotEl.addEventListener('click', (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        cycleGlow(glowCtx, 'skill', name);
+      });
+      row.appendChild(glowDotEl);
+      applyGlow(glowCtx.registry, row, 'skill', name, glowCtx.overrides);
+      applyGlow(glowCtx.registry, glowSwatchEl, 'skill', name, glowCtx.overrides);
+
       const nameEl = el('span', 'skill-row-name');
       nameEl.appendChild(text(name));
       const countEl = el('span', 'skill-row-count');
@@ -678,7 +840,11 @@ function toolAccent(name) {
   return TOOL_ACCENTS[name] || null;
 }
 
-function buildToolChip(item, onSelect) {
+function chipSkillName(item) {
+  return typeof item.input?.skill === 'string' && item.input.skill !== '' ? item.input.skill : null;
+}
+
+function buildToolChip(item, onSelect, glowCtx) {
   const chip = el('div', `chip chip-tool status-${item.status}`);
   const key = item.toolUseId == null ? '' : String(item.toolUseId);
   chip.dataset.toolUseId = key;
@@ -686,6 +852,11 @@ function buildToolChip(item, onSelect) {
 
   const accent = toolAccent(item.name);
   if (accent) chip.classList.add(accent.className);
+
+  if (item.name === 'Skill' && glowCtx) {
+    const skillName = chipSkillName(item);
+    if (skillName) applyGlow(glowCtx.registry, chip, 'skill', skillName, glowCtx.overrides);
+  }
 
   const dot = el('span', 'chip-dot');
   chip.appendChild(dot);
@@ -706,10 +877,18 @@ function buildToolChip(item, onSelect) {
   return chip;
 }
 
-function patchToolChip(chip, item) {
+function patchToolChip(chip, item, glowCtx) {
   chip.className = `chip chip-tool status-${item.status}`;
   const accent = toolAccent(item.name);
   if (accent) chip.classList.add(accent.className);
+
+  // patchToolChip overwrites className wholesale on every tool_end -- a
+  // skill chip's glow class must be re-applied here or it vanishes the
+  // moment its tool completes.
+  if (item.name === 'Skill' && glowCtx) {
+    const skillName = chipSkillName(item);
+    if (skillName) applyGlow(glowCtx.registry, chip, 'skill', skillName, glowCtx.overrides);
+  }
 }
 
 /**
@@ -720,7 +899,7 @@ function patchToolChip(chip, item) {
  * @param {(key:string) => void} [onSelect] called with the item's stable key on click
  * @returns {{node: Node, chip: Node|null}}
  */
-function buildEntryNode(item, onSelect) {
+function buildEntryNode(item, onSelect, glowCtx) {
   if (item.kind === 'prompt') {
     const block = el('blockquote', 'entry entry-prompt');
     const key = item.uuid == null ? '' : String(item.uuid);
@@ -739,7 +918,7 @@ function buildEntryNode(item, onSelect) {
   }
   // tool
   const wrap = el('div', 'entry entry-tool');
-  const chip = buildToolChip(item, onSelect);
+  const chip = buildToolChip(item, onSelect, glowCtx);
   wrap.appendChild(chip);
   return { node: wrap, chip };
 }
@@ -753,9 +932,10 @@ function buildEntryNode(item, onSelect) {
  * @param {string|null} sessionTitle
  * @param {(key:string) => void} [onSelect] called with the agent's key when its info button is clicked
  * @param {(source:string) => void} [onToggle] called when the header is clicked to expand/collapse
+ * @param {object} [glowCtx] {registry, overrides, storage} for the header's glow color + cycle control
  * @returns {object}
  */
-function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect, onToggle) {
+function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect, onToggle, glowCtx) {
   let entry = columnIndex.get(source);
   if (entry) return entry;
 
@@ -783,9 +963,11 @@ function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect,
 
   const statusRow = el('div', 'agent-header-status');
   const dotEl = el('span', 'agent-dot');
+  const { dot: glowDotEl, swatch: glowSwatchEl } = buildGlowControl();
   const durationEl = el('span', 'agent-duration');
   const countEl = el('span', 'agent-item-count');
   statusRow.appendChild(dotEl);
+  statusRow.appendChild(glowDotEl);
   statusRow.appendChild(durationEl);
   statusRow.appendChild(countEl);
 
@@ -809,22 +991,54 @@ function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect,
 
   board.appendChild(columnEl);
 
-  entry = { columnEl, headerEl, nameEl, descEl, listEl, chevronEl, dotEl, durationEl, countEl, expanded: false, itemNodes: new Map() };
+  entry = {
+    columnEl,
+    headerEl,
+    nameEl,
+    descEl,
+    listEl,
+    chevronEl,
+    dotEl,
+    durationEl,
+    countEl,
+    expanded: false,
+    itemNodes: new Map(),
+    glowDotEl,
+    glowSwatchEl,
+    glowKindName: null,
+  };
   columnIndex.set(source, entry);
-  updateColumnHeader(entry, source, agent, sessionTitle);
+
+  if (glowCtx) {
+    glowDotEl.addEventListener('click', (ev) => {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      if (entry.glowKindName) cycleGlow(glowCtx, 'agent', entry.glowKindName);
+    });
+  }
+
+  updateColumnHeader(entry, source, agent, sessionTitle, glowCtx);
   updateColumnStatus(entry, agent, Date.now());
   return entry;
 }
 
-function updateColumnHeader(entry, source, agent, sessionTitle) {
+function updateColumnHeader(entry, source, agent, sessionTitle, glowCtx) {
   clearChildren(entry.nameEl);
   clearChildren(entry.descEl);
+  let glowName;
   if (source === 'main') {
     entry.nameEl.appendChild(text('Main agent'));
     entry.descEl.appendChild(text(sessionTitle || ''));
+    glowName = 'main';
   } else {
-    entry.nameEl.appendChild(text(agent.agentType || 'agent'));
-    entry.descEl.appendChild(text(agent.description || ''));
+    const agentType = (agent && agent.agentType) || 'agent';
+    entry.nameEl.appendChild(text(agentType));
+    entry.descEl.appendChild(text((agent && agent.description) || ''));
+    glowName = agentType;
+  }
+  entry.glowKindName = glowName;
+  if (glowCtx) {
+    applyGlow(glowCtx.registry, entry.headerEl, 'agent', glowName, glowCtx.overrides);
+    if (entry.glowSwatchEl) applyGlow(glowCtx.registry, entry.glowSwatchEl, 'agent', glowName, glowCtx.overrides);
   }
 }
 
@@ -894,6 +1108,14 @@ export function mountSessionView(container) {
   const columnIndex = new Map();
   let selectedKey = null;
 
+  // Glow theming: overrides are read once per view mount and held for the
+  // lifetime of this controller; the registry maps 'kind:name' -> the set
+  // of live nodes currently showing that color, so cycling a color updates
+  // every node sharing it (header + its own swatch, or a skill chip) in
+  // one pass without a full re-render.
+  const glowStorage = glowStorageOf();
+  const glowCtx = { overrides: loadGlowOverrides(glowStorage), storage: glowStorage, registry: new Map() };
+
   function toggleColumn(source) {
     const entry = columnIndex.get(source);
     if (!entry) return;
@@ -906,7 +1128,7 @@ export function mountSessionView(container) {
 
   function column(source) {
     const agent = model.agents.get(source);
-    return ensureColumn(columnIndex, board, source, agent, model.title, openPane, toggleColumn);
+    return ensureColumn(columnIndex, board, source, agent, model.title, openPane, toggleColumn, glowCtx);
   }
 
   // Tick running-agent durations once a second; frozen (completed) agents
@@ -1104,7 +1326,7 @@ export function mountSessionView(container) {
     clearChildren(titleEl);
     titleEl.appendChild(text(title || ''));
     const mainEntry = columnIndex.get('main');
-    if (mainEntry) updateColumnHeader(mainEntry, 'main', ensureAgent(model, 'main'), title);
+    if (mainEntry) updateColumnHeader(mainEntry, 'main', ensureAgent(model, 'main'), title, glowCtx);
   }
 
   function setStatus(state) {
@@ -1125,7 +1347,7 @@ export function mountSessionView(container) {
     if (change.kind === 'spawn') {
       const agent = model.agents.get(change.source);
       const entry = column(change.source);
-      updateColumnHeader(entry, change.source, agent, model.title);
+      updateColumnHeader(entry, change.source, agent, model.title, glowCtx);
       updateColumnStatus(entry, agent, Date.now());
       scheduleRedrawEdges();
       return;
@@ -1134,7 +1356,7 @@ export function mountSessionView(container) {
     if (change.kind === 'item') {
       const agent = model.agents.get(change.source);
       const entry = column(change.source);
-      const { node, chip } = buildEntryNode(change.item, openPane);
+      const { node, chip } = buildEntryNode(change.item, openPane, glowCtx);
       entry.listEl.appendChild(node);
       if (change.item.kind === 'tool' && chip) {
         entry.itemNodes.set(change.item.toolUseId, chip);
@@ -1148,7 +1370,7 @@ export function mountSessionView(container) {
       const entry = columnIndex.get(change.source);
       if (entry) {
         const chipEl = entry.itemNodes.get(change.item.toolUseId);
-        if (chipEl) patchToolChip(chipEl, change.item);
+        if (chipEl) patchToolChip(chipEl, change.item, glowCtx);
         updateColumnStatus(entry, model.agents.get(change.source), Date.now());
       }
       // Live-update the open pane in place if it's showing this exact
@@ -1162,6 +1384,7 @@ export function mountSessionView(container) {
 
   function destroy() {
     clearInterval(durationTimer);
+    glowCtx.registry.clear();
     board.removeEventListener('scroll', scheduleRedrawEdges);
     if (resizeHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('resize', resizeHandler);
@@ -1230,7 +1453,12 @@ export function main() {
 
     overviewModel = createOverviewModel();
     overviewDirty = false;
-    renderOverview(pickerEl, overviewModel, onSelectSession);
+    // Overrides are read once per view mount (not once per render call --
+    // the overview re-renders on a coalesced dirty tick) and held for this
+    // mount's lifetime so a color chosen mid-session survives every
+    // subsequent full rebuild.
+    const glowState = { overrides: loadGlowOverrides(glowStorageOf()), storage: glowStorageOf() };
+    renderOverview(pickerEl, overviewModel, onSelectSession, glowState);
 
     const source = new EventSource('/api/overview');
     overviewStream = source;
@@ -1250,7 +1478,7 @@ export function main() {
     overviewTimer = setInterval(() => {
       if (!overviewDirty) return;
       overviewDirty = false;
-      renderOverview(pickerEl, overviewModel, onSelectSession);
+      renderOverview(pickerEl, overviewModel, onSelectSession, glowState);
     }, 1000);
   }
 
