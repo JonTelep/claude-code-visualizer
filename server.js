@@ -11,6 +11,7 @@ import { promises as fsp } from 'node:fs';
 
 import { listSessions } from './lib/sessions.js';
 import { createSessionTailer } from './lib/tailer.js';
+import { createOverviewAggregator } from './lib/overview.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -171,6 +172,42 @@ function handleStream(req, res, projectsDir, url, onStreamOpen, onStreamClose) {
   }
 }
 
+function handleOverview(req, res, projectsDir, onStreamOpen, onStreamClose) {
+  onStreamOpen();
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+  });
+  res.flushHeaders();
+
+  const aggregator = createOverviewAggregator({
+    projectsDir,
+    onEvent(event) {
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    },
+  });
+
+  const keepaliveTimer = setInterval(() => {
+    res.write(': keepalive\n\n');
+  }, KEEPALIVE_MS);
+
+  let cleaned = false;
+  function cleanup() {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(keepaliveTimer);
+    aggregator.stop();
+    onStreamClose();
+  }
+
+  req.on('close', cleanup);
+  res.on('close', cleanup);
+
+  aggregator.start();
+}
+
 function requestListener(projectsDir, getActiveStreams, incStreams, decStreams) {
   return (req, res) => {
     let url;
@@ -190,6 +227,11 @@ function requestListener(projectsDir, getActiveStreams, incStreams, decStreams) 
 
     if (pathname === '/api/stream') {
       handleStream(req, res, projectsDir, url, incStreams, decStreams);
+      return;
+    }
+
+    if (pathname === '/api/overview') {
+      handleOverview(req, res, projectsDir, incStreams, decStreams);
       return;
     }
 
