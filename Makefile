@@ -3,13 +3,17 @@
 
 PORT ?= 3000
 
-.PHONY: start test check clean
+.PHONY: start ensure test check clean
 
 ## start: run the visualizer server (http://localhost:$(PORT))
 start:
 	PORT=$(PORT) node server.js
 
-## test: run the full test suite (76 tests; must exit cleanly, no leaked handles)
+## ensure: start-or-find the one running visualizer server, print its URL
+ensure:
+	node scripts/ensure-server.js
+
+## test: run the full test suite (81 tests; must exit cleanly, no leaked handles)
 test:
 	timeout 60 node --test
 

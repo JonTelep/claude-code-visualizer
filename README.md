@@ -54,17 +54,19 @@ The server binds `127.0.0.1` only — your transcripts are never reachable from 
 ## Test it
 
 ```sh
-make test           # full suite: 76 tests, must exit cleanly
+make test           # full suite: 81 tests, must exit cleanly
 make check          # syntax-gate public/app.js only
 ```
 
 The suite runs entirely against checked-in fixtures (`test/fixtures/`) — it never reads your
-real transcripts. Two flagship e2e tests are the project's load-bearing guarantees and must
+real transcripts. Three flagship e2e tests are the project's load-bearing guarantees and must
 stay green forever:
 
 - `e2e: appended transcript lines reach the SSE stream within 2s` (`test/e2e-replay.test.js`)
 - `e2e: overview stream aggregates live sessions and delivers appended events within 2s`
   (`test/e2e-overview.test.js`)
+- `e2e: ensure-server is idempotent — repeated and concurrent runs yield one server and one URL`
+  (`test/e2e-autostart.test.js`)
 
 ## How it works
 
