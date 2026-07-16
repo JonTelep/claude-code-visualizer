@@ -80,10 +80,13 @@ demand from a shell alias or script.
 The running server's identity (port and pid) is recorded in a small state file — see
 `VISUALIZER_STATE_FILE` in the table above.
 
+Check on it or shut it down with `make status` (prints the URL and pid, or `not running`)
+and `make stop` (safely stops the recorded server, verifying its identity first).
+
 ## Test it
 
 ```sh
-make test           # full suite: 93 tests, must exit cleanly
+make test           # full suite: 99 tests, must exit cleanly
 make check          # syntax-gate public/app.js only
 ```
 

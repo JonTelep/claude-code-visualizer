@@ -27,6 +27,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_PROJECTS_DIR = path.join(__dirname, 'fixtures', 'sample-project');
 const REPO_ROOT = path.join(__dirname, '..');
 const ENSURE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'ensure-server.js');
+const SERVER_CTL_SCRIPT = path.join(REPO_ROOT, 'scripts', 'server-ctl.js');
 
 function get(port, requestPath) {
   return new Promise((resolve, reject) => {
@@ -142,6 +143,23 @@ async function killAndWait(pid, signal = 'SIGTERM') {
 
 function runEnsure(env) {
   return execFileAsync(process.execPath, [ENSURE_SCRIPT], { env, cwd: os.tmpdir() });
+}
+
+/**
+ * Run scripts/server-ctl.js <subcommand> and normalize the result whether it
+ * exits 0 or non-zero (execFile rejects on non-zero, but we want the exit
+ * code and streams either way).
+ */
+async function runCtl(env, subcommand) {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [SERVER_CTL_SCRIPT, subcommand], {
+      env,
+      cwd: os.tmpdir(),
+    });
+    return { code: 0, stdout, stderr };
+  } catch (err) {
+    return { code: err.code, stdout: err.stdout || '', stderr: err.stderr || '' };
+  }
 }
 
 test(
@@ -312,6 +330,149 @@ test('e2e: ensure-server recovers from a crashed spawner (lock aged 7s, past 10s
     assert.ok(!fs.existsSync(lockPath), 'lock file cleaned up');
   } finally {
     await killAndWait(pid);
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// scripts/server-ctl.js coverage
+// ---------------------------------------------------------------------------
+
+test('e2e: server-ctl status with no state file reports not running', async () => {
+  const ctx = await makeHermeticEnv();
+  try {
+    const result = await runCtl(ctx.env, 'status');
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout.trim(), 'not running');
+  } finally {
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: server-ctl status against a real running server reports its URL and pid', async () => {
+  const ctx = await makeHermeticEnv();
+  let pid;
+  try {
+    const ensured = await runEnsure(ctx.env);
+    const ensuredUrl = ensured.stdout.trim();
+    const state = await readStateFile(ctx.stateFile);
+    pid = state.pid;
+
+    const result = await runCtl(ctx.env, 'status');
+    assert.equal(result.code, 0);
+    assert.match(result.stdout.trim(), /^running: http:\/\/localhost:\d+ \(pid \d+\)$/);
+    assert.equal(
+      result.stdout.trim(),
+      `running: ${ensuredUrl} (pid ${pid})`,
+      'the URL matches the one ensure printed'
+    );
+    assert.ok(fs.existsSync(ctx.stateFile), 'state file still exists — status did not mutate');
+  } finally {
+    await killAndWait(pid);
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: server-ctl status with a state file pointing at a dead port reports stale, leaves file alone', async () => {
+  const ctx = await makeHermeticEnv();
+  try {
+    const probe = http.createServer();
+    await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const deadPort = probe.address().port;
+    await new Promise((resolve) => probe.close(resolve));
+
+    fs.writeFileSync(
+      ctx.stateFile,
+      JSON.stringify({ port: deadPort, pid: process.pid, startedAt: new Date().toISOString() })
+    );
+
+    const result = await runCtl(ctx.env, 'status');
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout.trim(), 'not running (stale state file)');
+    assert.ok(fs.existsSync(ctx.stateFile), 'state file NOT deleted by status');
+  } finally {
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: server-ctl stop against a running server stops it and removes the state file', async () => {
+  const ctx = await makeHermeticEnv();
+  let pid;
+  try {
+    await runEnsure(ctx.env);
+    const state = await readStateFile(ctx.stateFile);
+    pid = state.pid;
+
+    const result = await runCtl(ctx.env, 'stop');
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout.trim(), `stopped (pid ${pid})`);
+
+    assert.throws(
+      () => process.kill(pid, 0),
+      (err) => err.code === 'ESRCH',
+      'pid is gone'
+    );
+    assert.ok(!fs.existsSync(ctx.stateFile), 'state file removed');
+    pid = null; // already confirmed dead
+  } finally {
+    await killAndWait(pid);
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: server-ctl stop is idempotent — stopping twice reports not running the second time', async () => {
+  const ctx = await makeHermeticEnv();
+  let pid;
+  try {
+    await runEnsure(ctx.env);
+    const state = await readStateFile(ctx.stateFile);
+    pid = state.pid;
+
+    const first = await runCtl(ctx.env, 'stop');
+    assert.equal(first.code, 0);
+    pid = null; // confirmed stopped by the first call
+
+    const second = await runCtl(ctx.env, 'stop');
+    assert.equal(second.code, 0);
+    assert.equal(second.stdout.trim(), 'not running');
+  } finally {
+    await killAndWait(pid);
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: server-ctl stop never signals a foreign process squatting the recorded pid', async () => {
+  const ctx = await makeHermeticEnv();
+  let stubServer;
+  try {
+    stubServer = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, app: 'some-other-app', pid: 999999 }));
+    });
+    await new Promise((resolve) => stubServer.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubServer.address().port;
+
+    // Point the state file's pid at THIS test process's own pid — if stop
+    // ever sent a signal here, it would visibly kill (or hurt) the test
+    // runner itself.
+    fs.writeFileSync(
+      ctx.stateFile,
+      JSON.stringify({ port: stubPort, pid: process.pid, startedAt: new Date().toISOString() })
+    );
+
+    const result = await runCtl(ctx.env, 'stop');
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout.trim(), 'not running (removed stale state file)');
+
+    // Self-evidently still alive: kill(pid, 0) on our own pid never throws.
+    assert.doesNotThrow(() => process.kill(process.pid, 0));
+
+    // The stub must still answer — nothing was signaled.
+    const res = await get(stubPort, '/api/health');
+    assert.equal(res.statusCode, 200);
+    assert.equal(JSON.parse(res.body).app, 'some-other-app');
+  } finally {
+    if (stubServer) await new Promise((resolve) => stubServer.close(resolve));
     await cleanupHermeticEnv(ctx);
   }
 });

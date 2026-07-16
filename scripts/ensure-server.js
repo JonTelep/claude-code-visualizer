@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 
 import { stateFilePath, readState } from '../lib/state.js';
+import { probeHealth } from '../lib/health.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, '..', 'server.js');
@@ -35,16 +36,8 @@ const STALE_LOCK_MS = 10000;
  * @returns {Promise<boolean>}
  */
 async function isHealthy(port) {
-  try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/health`, {
-      signal: AbortSignal.timeout(500),
-    });
-    if (res.status !== 200) return false;
-    const body = await res.json();
-    return body && body.app === 'visualize-claude-code';
-  } catch {
-    return false;
-  }
+  const body = await probeHealth(port);
+  return body !== null && body.app === 'visualize-claude-code';
 }
 
 /**
