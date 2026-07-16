@@ -278,7 +278,15 @@ export function startServer({
       requestListener(projectsDir, skillsDir, () => activeStreamCount, incStreams, decStreams)
     );
 
-    server.on('error', reject);
+    const maxPort = port + 100;
+    server.on('error', (err) => {
+      if (err.code === 'EADDRINUSE' && port < maxPort) {
+        port += 1;
+        server.listen(port, '127.0.0.1');
+      } else {
+        reject(err);
+      }
+    });
 
     server.listen(port, '127.0.0.1', () => {
       const actualPort = server.address().port;
