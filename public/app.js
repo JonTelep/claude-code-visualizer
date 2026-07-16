@@ -69,12 +69,24 @@ function ensureAgent(model, source) {
       description: source === 'main' ? null : null,
       parentToolUseId: null,
       items: [],
+      // Earliest/latest event timestamps seen for this agent (ISO strings),
+      // used to compute how long the agent has been running.
+      firstTs: null,
+      lastTs: null,
+      // Count of tool chips still in 'running' status.
+      runningTools: 0,
       // toolUseId -> item, for O(1) tool_end joins.
       _toolIndex: new Map(),
     };
     model.agents.set(source, agent);
   }
   return agent;
+}
+
+function noteTs(agent, ts) {
+  if (typeof ts !== 'string' || ts === '') return;
+  if (agent.firstTs === null || ts < agent.firstTs) agent.firstTs = ts;
+  if (agent.lastTs === null || ts > agent.lastTs) agent.lastTs = ts;
 }
 
 /**
@@ -98,6 +110,7 @@ export function applyEvent(model, event) {
 
     case 'prompt': {
       const agent = ensureAgent(model, event.source);
+      noteTs(agent, event.ts);
       const item = { kind: 'prompt', uuid: event.uuid, text: event.text };
       agent.items.push(item);
       return { kind: 'item', source: event.source, item };
@@ -105,6 +118,7 @@ export function applyEvent(model, event) {
 
     case 'assistant_text': {
       const agent = ensureAgent(model, event.source);
+      noteTs(agent, event.ts);
       const item = { kind: 'assistant_text', uuid: event.uuid, text: event.text };
       agent.items.push(item);
       return { kind: 'item', source: event.source, item };
@@ -112,6 +126,8 @@ export function applyEvent(model, event) {
 
     case 'tool_start': {
       const agent = ensureAgent(model, event.source);
+      noteTs(agent, event.ts);
+      agent.runningTools += 1;
       const item = {
         kind: 'tool',
         toolUseId: event.toolUseId,
@@ -128,8 +144,10 @@ export function applyEvent(model, event) {
 
     case 'tool_end': {
       const agent = ensureAgent(model, event.source);
+      noteTs(agent, event.ts);
       const existing = agent._toolIndex.get(event.toolUseId);
       if (existing) {
+        if (existing.status === 'running') agent.runningTools -= 1;
         existing.status = event.isError ? 'error' : 'ok';
         existing.result = event.result;
         if (existing.name == null && event.name != null) existing.name = event.name;
@@ -187,6 +205,45 @@ export function relativeTime(mtimeMs, nowMs) {
   if (hr < 24) return `${hr}h ago`;
   const day = Math.floor(hr / 24);
   return `${day}d ago`;
+}
+
+/**
+ * Format a millisecond span as a compact duration: "42s", "3m 12s",
+ * "2h 05m", "1d 3h".
+ * @param {number} ms
+ * @returns {string}
+ */
+export function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) ms = 0;
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ${String(sec % 60).padStart(2, '0')}s`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr}h ${String(min % 60).padStart(2, '0')}m`;
+  const day = Math.floor(hr / 24);
+  return `${day}d ${hr % 24}h`;
+}
+
+/**
+ * Elapsed running time for an agent, in milliseconds. While the agent has
+ * tools still running the clock ticks against `nowMs`; once everything has
+ * completed it freezes at lastTs - firstTs. Returns null when the agent has
+ * no timestamped events yet.
+ * @param {object} agent
+ * @param {number} nowMs
+ * @returns {number|null}
+ */
+export function agentElapsedMs(agent, nowMs) {
+  if (!agent || agent.firstTs == null) return null;
+  const start = Date.parse(agent.firstTs);
+  if (!Number.isFinite(start)) return null;
+  if (agent.runningTools > 0) {
+    return Math.max(0, (typeof nowMs === 'number' ? nowMs : Date.now()) - start);
+  }
+  const end = agent.lastTs == null ? start : Date.parse(agent.lastTs);
+  if (!Number.isFinite(end)) return 0;
+  return Math.max(0, end - start);
 }
 
 /**
@@ -499,26 +556,57 @@ function buildEntryNode(item, onSelect) {
  * @param {string} source
  * @param {object} agent
  * @param {string|null} sessionTitle
- * @param {(key:string) => void} [onSelect] called with the agent's key on header click
+ * @param {(key:string) => void} [onSelect] called with the agent's key when its info button is clicked
+ * @param {(source:string) => void} [onToggle] called when the header is clicked to expand/collapse
  * @returns {object}
  */
-function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect) {
+function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect, onToggle) {
   let entry = columnIndex.get(source);
   if (entry) return entry;
 
-  const columnEl = el('div', 'agent-column');
+  const columnEl = el('div', 'agent-column collapsed');
   columnEl.dataset.source = source;
 
   const headerEl = el('div', 'agent-header');
   headerEl.dataset.key = source;
+
+  const headerTop = el('div', 'agent-header-top');
+  const chevronEl = el('span', 'agent-header-chevron');
+  chevronEl.appendChild(text('▸'));
   const nameEl = el('div', 'agent-header-name');
+  const infoBtn = document.createElement('button');
+  infoBtn.type = 'button';
+  infoBtn.className = 'agent-header-info';
+  infoBtn.setAttribute('aria-label', 'Agent details');
+  infoBtn.setAttribute('title', 'Agent details');
+  infoBtn.appendChild(text('ⓘ'));
+  headerTop.appendChild(chevronEl);
+  headerTop.appendChild(nameEl);
+  headerTop.appendChild(infoBtn);
+
   const descEl = el('div', 'agent-header-desc');
-  headerEl.appendChild(nameEl);
+
+  const statusRow = el('div', 'agent-header-status');
+  const dotEl = el('span', 'agent-dot');
+  const durationEl = el('span', 'agent-duration');
+  const countEl = el('span', 'agent-item-count');
+  statusRow.appendChild(dotEl);
+  statusRow.appendChild(durationEl);
+  statusRow.appendChild(countEl);
+
+  headerEl.appendChild(headerTop);
   headerEl.appendChild(descEl);
+  headerEl.appendChild(statusRow);
   columnEl.appendChild(headerEl);
 
+  if (typeof onToggle === 'function') {
+    headerEl.addEventListener('click', () => onToggle(source));
+  }
   if (typeof onSelect === 'function') {
-    headerEl.addEventListener('click', () => onSelect(source));
+    infoBtn.addEventListener('click', (ev) => {
+      if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      onSelect(source);
+    });
   }
 
   const listEl = el('div', 'agent-items');
@@ -526,9 +614,10 @@ function ensureColumn(columnIndex, board, source, agent, sessionTitle, onSelect)
 
   board.appendChild(columnEl);
 
-  entry = { columnEl, headerEl, nameEl, descEl, listEl, itemNodes: new Map() };
+  entry = { columnEl, headerEl, nameEl, descEl, listEl, chevronEl, dotEl, durationEl, countEl, expanded: false, itemNodes: new Map() };
   columnIndex.set(source, entry);
   updateColumnHeader(entry, source, agent, sessionTitle);
+  updateColumnStatus(entry, agent, Date.now());
   return entry;
 }
 
@@ -542,6 +631,19 @@ function updateColumnHeader(entry, source, agent, sessionTitle) {
     entry.nameEl.appendChild(text(agent.agentType || 'agent'));
     entry.descEl.appendChild(text(agent.description || ''));
   }
+}
+
+function updateColumnStatus(entry, agent, nowMs) {
+  const running = agent.runningTools > 0;
+  entry.dotEl.className = `agent-dot ${running ? 'agent-dot-running' : 'agent-dot-idle'}`;
+
+  clearChildren(entry.durationEl);
+  const elapsed = agentElapsedMs(agent, nowMs);
+  entry.durationEl.appendChild(text(elapsed == null ? '—' : `${running ? 'running ' : ''}${formatDuration(elapsed)}`));
+
+  clearChildren(entry.countEl);
+  const n = agent.items.length;
+  entry.countEl.appendChild(text(`${n} item${n === 1 ? '' : 's'}`));
 }
 
 /**
@@ -596,6 +698,31 @@ export function mountSessionView(container) {
   const model = createModel();
   const columnIndex = new Map();
   let selectedKey = null;
+
+  function toggleColumn(source) {
+    const entry = columnIndex.get(source);
+    if (!entry) return;
+    entry.expanded = !entry.expanded;
+    entry.columnEl.className = `agent-column ${entry.expanded ? 'expanded' : 'collapsed'}`;
+    clearChildren(entry.chevronEl);
+    entry.chevronEl.appendChild(text(entry.expanded ? '▾' : '▸'));
+    scheduleRedrawEdges();
+  }
+
+  function column(source) {
+    const agent = model.agents.get(source);
+    return ensureColumn(columnIndex, board, source, agent, model.title, openPane, toggleColumn);
+  }
+
+  // Tick running-agent durations once a second; frozen (completed) agents
+  // render the same string every tick, so this is cheap and idempotent.
+  const durationTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [source, agent] of model.agents) {
+      const entry = columnIndex.get(source);
+      if (entry) updateColumnStatus(entry, agent, now);
+    }
+  }, 1000);
 
   let redrawScheduled = false;
   function scheduleRedrawEdges() {
@@ -802,20 +929,22 @@ export function mountSessionView(container) {
 
     if (change.kind === 'spawn') {
       const agent = model.agents.get(change.source);
-      const entry = ensureColumn(columnIndex, board, change.source, agent, model.title, openPane);
+      const entry = column(change.source);
       updateColumnHeader(entry, change.source, agent, model.title);
+      updateColumnStatus(entry, agent, Date.now());
       scheduleRedrawEdges();
       return;
     }
 
     if (change.kind === 'item') {
       const agent = model.agents.get(change.source);
-      const entry = ensureColumn(columnIndex, board, change.source, agent, model.title, openPane);
+      const entry = column(change.source);
       const { node, chip } = buildEntryNode(change.item, openPane);
       entry.listEl.appendChild(node);
       if (change.item.kind === 'tool' && chip) {
         entry.itemNodes.set(change.item.toolUseId, chip);
       }
+      updateColumnStatus(entry, agent, Date.now());
       scheduleRedrawEdges();
       return;
     }
@@ -825,6 +954,7 @@ export function mountSessionView(container) {
       if (entry) {
         const chipEl = entry.itemNodes.get(change.item.toolUseId);
         if (chipEl) patchToolChip(chipEl, change.item);
+        updateColumnStatus(entry, model.agents.get(change.source), Date.now());
       }
       // Live-update the open pane in place if it's showing this exact
       // tool -- driven by the same event-apply path, not a timer.
@@ -836,6 +966,7 @@ export function mountSessionView(container) {
   }
 
   function destroy() {
+    clearInterval(durationTimer);
     board.removeEventListener('scroll', scheduleRedrawEdges);
     if (resizeHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('resize', resizeHandler);

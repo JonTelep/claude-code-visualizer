@@ -201,6 +201,80 @@ test('ui-dom: clicking a tool chip opens the detail pane showing running state, 
   }
 });
 
+test('ui-dom: agent columns render collapsed boxes with duration + count, header click expands, info button opens agent detail', async () => {
+  const stub = installDomStub({
+    sessionsResponse: [
+      {
+        projectSlug: SLUG,
+        sessionId: SESSION_ID,
+        title: 'Fix the flaky login test',
+        cwd: '/home/user/demo',
+        mtimeMs: Date.now(),
+        sizeBytes: 512,
+        live: true,
+      },
+    ],
+  });
+
+  try {
+    setUpDocument(stub);
+    const mod = await import(`../public/app.js?t=${Date.now()}-d`);
+
+    // Pure duration helpers.
+    assert.equal(mod.formatDuration(42_000), '42s');
+    assert.equal(mod.formatDuration(192_000), '3m 12s');
+    assert.equal(mod.formatDuration(2 * 3600_000 + 5 * 60_000), '2h 05m');
+
+    mod.main();
+    await tick(3);
+    stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
+    await tick(3);
+
+    const source = StubEventSource.instances[0];
+    source.triggerOpen();
+    for (const event of loadFixtureEvents()) source.emit(event);
+
+    const sessionDiv = stub.document.getElementById('session');
+    const columns = sessionDiv.querySelectorAll('.agent-column');
+    assert.equal(columns.length, 2);
+
+    // Every column starts collapsed; its header still declares what the
+    // agent is, plus a duration and item count.
+    for (const column of columns) {
+      assert.ok(column.classList.contains('collapsed'), 'columns must start collapsed');
+      assert.ok(column.querySelector('.agent-header-name').textContent.length > 0);
+      assert.match(column.querySelector('.agent-item-count').textContent, /\d+ items?/);
+      assert.notEqual(column.querySelector('.agent-duration').textContent, '');
+    }
+
+    // Main agent has a still-running Agent tool in the fixture -> ticking.
+    const mainColumn = columns.find((c) => c.dataset.source === 'main');
+    assert.ok(mainColumn.querySelector('.agent-dot-running'), 'main agent should show a running dot');
+    assert.match(mainColumn.querySelector('.agent-duration').textContent, /^running /);
+
+    // The subagent finished all its tools -> frozen elapsed time, idle dot.
+    const subColumn = columns.find((c) => c.dataset.source !== 'main');
+    assert.ok(subColumn.querySelector('.agent-dot-idle'), 'finished subagent should show an idle dot');
+
+    // Header click expands, second click collapses again.
+    const header = mainColumn.querySelector('.agent-header');
+    header.dispatchEvent('click', {});
+    assert.ok(mainColumn.classList.contains('expanded'), 'header click must expand the column');
+    header.dispatchEvent('click', {});
+    assert.ok(mainColumn.classList.contains('collapsed'), 'second header click must collapse again');
+
+    // The info button opens the detail pane without toggling expansion.
+    const infoBtn = subColumn.querySelector('.agent-header-info');
+    infoBtn.dispatchEvent('click', {});
+    const pane = sessionDiv.querySelector('.detail-pane');
+    assert.equal(pane.hidden, false, 'info button must open the detail pane');
+    assert.match(pane.textContent, /Spawn prompt/);
+    assert.ok(subColumn.classList.contains('collapsed'), 'info click must not expand the column');
+  } finally {
+    stub.restore();
+  }
+});
+
 test('ui-dom: navigating picker -> session -> picker clears every interval and closes every stream', async () => {
   const stub = installDomStub({
     sessionsResponse: [
@@ -224,17 +298,19 @@ test('ui-dom: navigating picker -> session -> picker clears every interval and c
     await tick(3);
     assert.equal(stub.intervalCounters.created, 1, 'picker should start exactly one interval');
 
-    // picker -> session
+    // picker -> session (the session view starts its own 1s duration ticker)
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
     assert.equal(stub.intervalCounters.cleared, 1, 'entering session must clear the picker interval');
+    assert.equal(stub.intervalCounters.created, 2, 'session view should start its duration ticker');
     assert.equal(StubEventSource.instances.length, 1);
 
     // session -> picker
     stub.window.location.hash = '#/';
     await tick(3);
     assert.equal(StubEventSource.closeCount, 1, 'leaving session must close its EventSource');
-    assert.equal(stub.intervalCounters.created, 2, 'returning to picker should start a fresh interval');
+    assert.equal(stub.intervalCounters.cleared, 2, 'leaving session must clear its duration ticker');
+    assert.equal(stub.intervalCounters.created, 3, 'returning to picker should start a fresh interval');
 
     // picker -> session -> picker again, to be sure repeated navigation
     // does not accumulate anything.
