@@ -85,8 +85,11 @@ test('ui-dom: session view renders two agent columns with correct chip statuses'
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
 
-    assert.equal(StubEventSource.instances.length, 1, 'expected exactly one EventSource opened');
-    const source = StubEventSource.instances[0];
+    // Two streams have opened by now: the overview's (mounted on entering
+    // `#/` at main()) and the session's (opened on navigating away from
+    // it). The session's is the most recently opened.
+    assert.equal(StubEventSource.instances.length, 2, 'expected the overview stream plus the session stream opened');
+    const source = StubEventSource.instances[StubEventSource.instances.length - 1];
     source.triggerOpen();
 
     const events = loadFixtureEvents();
@@ -151,7 +154,9 @@ test('ui-dom: clicking a tool chip opens the detail pane showing running state, 
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
 
-    const source = StubEventSource.instances[0];
+    // The most recently opened stream is the session's (the overview's
+    // opened first, at main()'s initial mount, and was closed on navigating away).
+    const source = StubEventSource.instances[StubEventSource.instances.length - 1];
     source.triggerOpen();
 
     const sessionDiv = stub.document.getElementById('session');
@@ -230,7 +235,9 @@ test('ui-dom: agent columns render collapsed boxes with duration + count, header
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
 
-    const source = StubEventSource.instances[0];
+    // The most recently opened stream is the session's (the overview's
+    // opened first, at main()'s initial mount, and was closed on navigating away).
+    const source = StubEventSource.instances[StubEventSource.instances.length - 1];
     source.triggerOpen();
     for (const event of loadFixtureEvents()) source.emit(event);
 
@@ -296,44 +303,192 @@ test('ui-dom: navigating picker -> session -> picker clears every interval and c
 
     mod.main();
     await tick(3);
-    assert.equal(stub.intervalCounters.created, 1, 'picker should start exactly one interval');
+    assert.equal(stub.intervalCounters.created, 1, 'overview should start exactly one render interval');
+    assert.equal(StubEventSource.openCount, 1, 'overview should open exactly one stream');
 
-    // picker -> session (the session view starts its own 1s duration ticker)
+    // overview -> session (the session view starts its own 1s duration ticker)
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
-    assert.equal(stub.intervalCounters.cleared, 1, 'entering session must clear the picker interval');
+    assert.equal(stub.intervalCounters.cleared, 1, 'entering session must clear the overview render interval');
     assert.equal(stub.intervalCounters.created, 2, 'session view should start its duration ticker');
-    assert.equal(StubEventSource.instances.length, 1);
+    assert.equal(StubEventSource.closeCount, 1, 'entering session must close the overview stream');
+    assert.equal(StubEventSource.openCount, 2, 'entering session must open its own stream');
 
-    // session -> picker
+    // session -> overview
     stub.window.location.hash = '#/';
     await tick(3);
-    assert.equal(StubEventSource.closeCount, 1, 'leaving session must close its EventSource');
+    assert.equal(StubEventSource.closeCount, 2, 'leaving session must close its EventSource');
     assert.equal(stub.intervalCounters.cleared, 2, 'leaving session must clear its duration ticker');
-    assert.equal(stub.intervalCounters.created, 3, 'returning to picker should start a fresh interval');
+    assert.equal(stub.intervalCounters.created, 3, 'returning to overview should start a fresh render interval');
+    assert.equal(StubEventSource.openCount, 3, 'returning to overview should open a fresh stream');
 
-    // picker -> session -> picker again, to be sure repeated navigation
+    // overview -> session -> overview again, to be sure repeated navigation
     // does not accumulate anything.
     stub.window.location.hash = mod.sessionHash(SLUG, SESSION_ID);
     await tick(3);
     stub.window.location.hash = '#/';
     await tick(3);
 
-    // The test ends back on the picker, which legitimately keeps exactly
-    // one interval alive (its own poll timer) -- the invariant under test
-    // is that intervals never *accumulate* beyond that single active one,
-    // and that every stream, since none is open while on the picker, was
-    // fully closed.
+    // The test ends back on the overview, which legitimately keeps exactly
+    // one interval alive (its own render timer) and one stream open (its
+    // own) -- the invariant under test is that intervals and streams never
+    // *accumulate* beyond that single active one.
+    assert.equal(StubEventSource.openCount, 5, 'one stream opened per view entered: overview, session, overview, session, overview');
+    assert.equal(StubEventSource.closeCount, 4, 'every stream but the final overview one must have closed');
+    assert.equal(
+      StubEventSource.instances[StubEventSource.instances.length - 1].url,
+      '/api/overview',
+      'the one stream still open at the end must be the overview stream'
+    );
     assert.equal(
       stub.intervalCounters.created - stub.intervalCounters.cleared,
       1,
-      'exactly one interval (the current picker poll) should still be active, none leaked'
+      'exactly one interval (the current overview render timer) should still be active, none leaked'
+    );
+    assert.equal(stub.intervalCounters.active.size, 1, 'exactly one interval left active');
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: re-entering the overview via a picker -> picker hash change does not stack streams or leak intervals', async () => {
+  const stub = installDomStub({
+    sessionsResponse: [
+      {
+        projectSlug: SLUG,
+        sessionId: SESSION_ID,
+        title: 'Fix the flaky login test',
+        cwd: '/home/user/demo',
+        mtimeMs: Date.now(),
+        sizeBytes: 512,
+        live: true,
+      },
+    ],
+  });
+
+  try {
+    setUpDocument(stub);
+    const mod = await import(`../public/app.js?t=${Date.now()}-e`);
+
+    mod.main();
+    await tick(3);
+    assert.equal(StubEventSource.openCount, 1, 'overview should open exactly one stream on mount');
+    assert.equal(stub.intervalCounters.active.size, 1, 'overview should start exactly one active interval');
+
+    // Both '#/' and '#/not-a-session-route' parse to the picker route, so
+    // this is a picker -> picker transition: hashchange still fires (the
+    // stub always fires it on assignment), and route() calls showOverview()
+    // again without ever having left the overview.
+    stub.window.location.hash = '#/not-a-session-route';
+    await tick(3);
+
+    assert.equal(
+      StubEventSource.openCount - StubEventSource.closeCount,
+      1,
+      'exactly one overview stream should be open after a picker -> picker hash change'
     );
     assert.equal(
-      StubEventSource.openCount,
-      StubEventSource.closeCount,
-      'every EventSource opened must eventually be closed'
+      stub.intervalCounters.active.size,
+      1,
+      'exactly one interval should be active after a picker -> picker hash change'
     );
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: renderOverview shows two cards, one live badge, correct stat tiles, a skill row, live-only activity, and click selection', async () => {
+  const stub = installDomStub();
+
+  try {
+    const pickerDiv = stub.document.createElement('div');
+    pickerDiv.id = 'picker';
+
+    const mod = await import(`../public/app.js?t=${Date.now()}-overview-render`);
+
+    const LIVE_ID = SESSION_ID;
+    const DEAD_ID = 'bbbb1111-2222-3333-4444-555566667777';
+
+    const model = mod.createOverviewModel();
+    mod.applyOverviewEvent(model, {
+      type: 'sessions_snapshot',
+      sessions: [
+        {
+          projectSlug: SLUG,
+          sessionId: LIVE_ID,
+          title: 'Live session',
+          cwd: '/home/user/demo',
+          mtimeMs: Date.now(),
+          sizeBytes: 512,
+          live: true,
+        },
+        {
+          projectSlug: SLUG,
+          sessionId: DEAD_ID,
+          title: 'Dead session',
+          cwd: '/home/user/demo2',
+          mtimeMs: Date.now() - 3600_000,
+          sizeBytes: 256,
+          live: false,
+        },
+      ],
+    });
+
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: {
+        type: 'tool_start',
+        source: 'main',
+        ts: '2024-01-01T00:00:00.000Z',
+        toolUseId: 'toolu_agent_1',
+        name: 'Agent',
+        input: { description: 'do work' },
+      },
+    });
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: {
+        type: 'tool_start',
+        source: 'main',
+        ts: '2024-01-01T00:00:01.000Z',
+        toolUseId: 'toolu_skill_1',
+        name: 'Skill',
+        input: { skill: 'dataviz' },
+      },
+    });
+
+    let selected = null;
+    mod.renderOverview(pickerDiv, model, (slug, sessionId) => {
+      selected = { slug, sessionId };
+    });
+
+    const cards = pickerDiv.querySelectorAll('.session-card');
+    assert.equal(cards.length, 2, 'expected two session cards');
+
+    const liveBadges = pickerDiv.querySelectorAll('.live-badge');
+    assert.equal(liveBadges.length, 1, 'expected exactly one live badge');
+
+    const statNumbers = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbers.length, 2);
+    assert.equal(statNumbers[0].textContent, '1', 'live sessions tile should read 1');
+    assert.equal(statNumbers[1].textContent, '1', 'subagents running tile should read 1');
+
+    const skillRows = pickerDiv.querySelectorAll('.skill-row');
+    assert.equal(skillRows.length, 1);
+    assert.match(skillRows[0].textContent, /dataviz/);
+    assert.match(skillRows[0].textContent, /1/);
+
+    const liveCard = cards.find((c) => c.querySelector('.card-title').textContent.includes('Live session'));
+    const deadCard = cards.find((c) => c.querySelector('.card-title').textContent.includes('Dead session'));
+    assert.ok(liveCard.querySelector('.card-activity'), 'live card must show a current activity line');
+    assert.ok(!deadCard.querySelector('.card-activity'), 'dead card must show no activity line');
+
+    deadCard.dispatchEvent('click', {});
+    assert.deepEqual(selected, { slug: SLUG, sessionId: DEAD_ID }, 'clicking a card must select its slug + sessionId');
   } finally {
     stub.restore();
   }

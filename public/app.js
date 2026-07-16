@@ -388,6 +388,126 @@ function safeStringifyPretty(value) {
 }
 
 // ---------------------------------------------------------------------
+// Pure: overview model reducer + selectors
+// ---------------------------------------------------------------------
+
+/**
+ * Create a fresh overview-dashboard model.
+ * @returns {{sessions: Array<object>, sessionModels: Map<string, object>, lastTool: Map<string, object>, skillCounts: Map<string, number>}}
+ */
+export function createOverviewModel() {
+  return {
+    sessions: [],
+    sessionModels: new Map(),
+    lastTool: new Map(),
+    skillCounts: new Map(),
+  };
+}
+
+/**
+ * Apply one message from the `/api/overview` SSE stream to the overview
+ * model, mutating it in place. `sessions_snapshot` replaces the session
+ * list wholesale; `session_event` delegates its inner event to the
+ * existing Phase 1 `applyEvent` reducer against a per-session sub-model,
+ * keyed by `${slug}/${sessionId}` (note the wire's `slug` vs.
+ * `listSessions`'s `projectSlug` -- callers joining against
+ * `model.sessions` must build the same key from
+ * `${session.projectSlug}/${session.sessionId}`).
+ * @param {object} model
+ * @param {object} ev
+ * @returns {object|null} change descriptor, or null if nothing changed
+ */
+export function applyOverviewEvent(model, ev) {
+  if (!ev || typeof ev !== 'object') return null;
+
+  if (ev.type === 'sessions_snapshot') {
+    model.sessions = Array.isArray(ev.sessions) ? ev.sessions : [];
+    return { kind: 'snapshot' };
+  }
+
+  if (ev.type === 'session_event') {
+    const key = `${ev.slug}/${ev.sessionId}`;
+    let sessionModel = model.sessionModels.get(key);
+    if (!sessionModel) {
+      sessionModel = createModel();
+      model.sessionModels.set(key, sessionModel);
+    }
+
+    const change = applyEvent(sessionModel, ev.event);
+
+    if (ev.event && ev.event.type === 'tool_start' && change && change.item) {
+      model.lastTool.set(key, change.item);
+      if (ev.event.name === 'Skill') {
+        const skill =
+          typeof ev.event.input?.skill === 'string' && ev.event.input.skill !== ''
+            ? ev.event.input.skill
+            : '(unknown)';
+        model.skillCounts.set(skill, (model.skillCounts.get(skill) || 0) + 1);
+      }
+    }
+
+    return { kind: 'update', key };
+  }
+
+  return null;
+}
+
+/**
+ * Count sessions currently marked live in the latest snapshot.
+ * @param {object} model
+ * @returns {number}
+ */
+export function liveSessionCount(model) {
+  if (!Array.isArray(model.sessions)) return 0;
+  return model.sessions.filter((s) => s && s.live === true).length;
+}
+
+/**
+ * Count running subagents across every live session: tool items named
+ * 'Agent' or 'Task' with status 'running' in that session's main agent.
+ * Dead sessions (per the latest snapshot) never count, even if a stale
+ * per-session model still shows a running spawn -- the session is no
+ * longer being tailed, so that state can never update again.
+ * @param {object} model
+ * @returns {number}
+ */
+export function runningAgentCount(model) {
+  if (!Array.isArray(model.sessions)) return 0;
+  let count = 0;
+  for (const session of model.sessions) {
+    if (!session || session.live !== true) continue;
+    const key = `${session.projectSlug}/${session.sessionId}`;
+    const sessionModel = model.sessionModels.get(key);
+    if (!sessionModel) continue;
+    const main = sessionModel.agents.get('main');
+    if (!main) continue;
+    for (const item of main.items) {
+      if (item.kind === 'tool' && (item.name === 'Agent' || item.name === 'Task') && item.status === 'running') {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Skill usage counts as [name, count] pairs, sorted count-descending then
+ * name-ascending for deterministic sidebar order.
+ * @param {object} model
+ * @returns {Array<[string, number]>}
+ */
+export function skillCountsSorted(model) {
+  const pairs = Array.from(model.skillCounts.entries());
+  pairs.sort((a, b) => {
+    if (b[1] !== a[1]) return b[1] - a[1];
+    if (a[0] < b[0]) return -1;
+    if (a[0] > b[0]) return 1;
+    return 0;
+  });
+  return pairs;
+}
+
+// ---------------------------------------------------------------------
 // DOM layer -- everything below touches document/window, but only ever
 // from inside functions, never at module-evaluation time.
 // ---------------------------------------------------------------------
@@ -411,72 +531,147 @@ function text(str) {
   return document.createTextNode(str == null ? '' : String(str));
 }
 
-/**
- * Render the session picker rows into `container` from a sessions array.
- * Static chrome (empty-state message) may use literal-string innerHTML;
- * every session-derived string goes through textContent.
- * @param {HTMLElement} container
- * @param {Array<object>} sessions
- * @param {(slug:string, sessionId:string) => void} onSelect
- * @param {number} nowMs
- */
-export function renderPicker(container, sessions, onSelect, nowMs) {
-  clearChildren(container);
+function buildStatTile(value, label) {
+  const tile = el('div', 'stat-tile');
+  const number = el('div', 'stat-tile-number');
+  number.appendChild(text(String(value)));
+  const labelEl = el('div', 'stat-tile-label');
+  labelEl.appendChild(text(label));
+  tile.appendChild(number);
+  tile.appendChild(labelEl);
+  return tile;
+}
 
+function buildSessionCard(session, model, onSelect, nowMs) {
+  const card = el('div', 'session-card');
+  card.setAttribute('role', 'button');
+  card.setAttribute('tabindex', '0');
+
+  const titleLine = el('div', 'card-title');
+  titleLine.appendChild(text(session.title));
+  if (session.live) {
+    const badge = el('span', 'live-badge');
+    badge.appendChild(text('LIVE'));
+    titleLine.appendChild(badge);
+  }
+  card.appendChild(titleLine);
+
+  const cwdLine = el('div', 'card-cwd');
+  cwdLine.appendChild(text(session.cwd));
+  card.appendChild(cwdLine);
+
+  const metaLine = el('div', 'card-meta');
+  metaLine.appendChild(text(`${relativeTime(session.mtimeMs, nowMs)} · ${formatBytes(session.sizeBytes)}`));
+  card.appendChild(metaLine);
+
+  if (session.live) {
+    const key = `${session.projectSlug}/${session.sessionId}`;
+    const sessionModel = model.sessionModels.get(key);
+    if (sessionModel) {
+      let subagentCount = 0;
+      let toolsRunning = 0;
+      for (const [source, agent] of sessionModel.agents) {
+        if (source !== 'main') subagentCount += 1;
+        toolsRunning += agent.runningTools;
+      }
+      const countsLine = el('div', 'card-counts');
+      countsLine.appendChild(text(`${subagentCount} subagents · ${toolsRunning} tools running`));
+      card.appendChild(countsLine);
+
+      const lastTool = model.lastTool.get(key);
+      if (lastTool) {
+        const activity = el('div', 'card-activity');
+        const dotWrap = el('span', `chip status-${lastTool.status}`);
+        dotWrap.appendChild(el('span', 'chip-dot'));
+        activity.appendChild(dotWrap);
+
+        const nameSpan = el('span', 'card-activity-name');
+        nameSpan.appendChild(text(lastTool.name == null ? '(unknown tool)' : lastTool.name));
+        activity.appendChild(nameSpan);
+
+        const summarySpan = el('span', 'card-activity-summary');
+        summarySpan.appendChild(text(summarizeInput(lastTool.name, lastTool.input)));
+        activity.appendChild(summarySpan);
+
+        card.appendChild(activity);
+      }
+    }
+  }
+
+  const activate = () => onSelect(session.projectSlug, session.sessionId);
+  card.addEventListener('click', activate);
+  card.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      activate();
+    }
+  });
+
+  return card;
+}
+
+/**
+ * Render the overview dashboard into `container`: a top bar with two stat
+ * tiles, a grid of session cards, and a skill-usage sidebar. A full
+ * rebuild each call, like the Phase 1 picker it replaces. Every
+ * session/event-derived string goes through textContent; static chrome
+ * may use literal strings.
+ * @param {HTMLElement} container
+ * @param {object} model an overview model (see createOverviewModel)
+ * @param {(slug:string, sessionId:string) => void} onSelect
+ */
+export function renderOverview(container, model, onSelect) {
+  clearChildren(container);
+  const nowMs = Date.now();
+
+  const topbar = el('div', 'overview-topbar');
   const heading = el('h1', 'picker-heading');
   heading.appendChild(text('Sessions'));
-  container.appendChild(heading);
+  topbar.appendChild(heading);
+  topbar.appendChild(buildStatTile(liveSessionCount(model), 'live sessions'));
+  topbar.appendChild(buildStatTile(runningAgentCount(model), 'subagents running'));
+  container.appendChild(topbar);
 
-  if (!Array.isArray(sessions) || sessions.length === 0) {
+  const body = el('div', 'overview-body');
+
+  const grid = el('div', 'overview-grid');
+  const sessions = Array.isArray(model.sessions) ? model.sessions : [];
+  if (sessions.length === 0) {
     const empty = el('p', 'picker-empty');
     empty.appendChild(text('No sessions found.'));
-    container.appendChild(empty);
-    return;
-  }
-
-  const list = el('div', 'picker-list');
-  for (const session of sessions) {
-    const row = el('div', 'picker-row');
-    row.setAttribute('role', 'button');
-    row.setAttribute('tabindex', '0');
-
-    const main = el('div', 'picker-row-main');
-    const titleLine = el('div', 'picker-row-title');
-    titleLine.appendChild(text(session.title));
-    if (session.live) {
-      const badge = el('span', 'live-badge');
-      badge.appendChild(text('LIVE'));
-      titleLine.appendChild(badge);
+    grid.appendChild(empty);
+  } else {
+    for (const session of sessions) {
+      grid.appendChild(buildSessionCard(session, model, onSelect, nowMs));
     }
-    main.appendChild(titleLine);
-
-    const cwdLine = el('div', 'picker-row-cwd');
-    cwdLine.appendChild(text(session.cwd));
-    main.appendChild(cwdLine);
-
-    row.appendChild(main);
-
-    const meta = el('div', 'picker-row-meta');
-    const time = el('span', 'picker-row-time');
-    time.appendChild(text(relativeTime(session.mtimeMs, nowMs)));
-    const size = el('span', 'picker-row-size');
-    size.appendChild(text(formatBytes(session.sizeBytes)));
-    meta.appendChild(time);
-    meta.appendChild(size);
-    row.appendChild(meta);
-
-    const activate = () => onSelect(session.projectSlug, session.sessionId);
-    row.addEventListener('click', activate);
-    row.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        activate();
-      }
-    });
-
-    list.appendChild(row);
   }
-  container.appendChild(list);
+  body.appendChild(grid);
+
+  const sidebar = el('div', 'overview-sidebar');
+  const sidebarHeading = el('h2', 'overview-sidebar-heading');
+  sidebarHeading.appendChild(text('Skills used'));
+  sidebar.appendChild(sidebarHeading);
+
+  const skills = skillCountsSorted(model);
+  if (skills.length === 0) {
+    const empty = el('p', 'picker-empty');
+    empty.appendChild(text('No skills used yet.'));
+    sidebar.appendChild(empty);
+  } else {
+    for (const [name, count] of skills) {
+      const row = el('div', 'skill-row');
+      const nameEl = el('span', 'skill-row-name');
+      nameEl.appendChild(text(name));
+      const countEl = el('span', 'skill-row-count');
+      countEl.appendChild(text(String(count)));
+      row.appendChild(nameEl);
+      row.appendChild(countEl);
+      sidebar.appendChild(row);
+    }
+  }
+  body.appendChild(sidebar);
+
+  container.appendChild(body);
 }
 
 function toolAccent(name) {
@@ -992,15 +1187,28 @@ export function main() {
   const pickerEl = document.getElementById('picker');
   const sessionEl = document.getElementById('session');
 
-  let pickerTimer = null;
+  let overviewTimer = null;
+  let overviewStream = null;
+  let overviewModel = null;
+  let overviewDirty = false;
   let currentStream = null;
   let currentSessionController = null;
 
-  function stopPicker() {
-    if (pickerTimer !== null) {
-      clearInterval(pickerTimer);
-      pickerTimer = null;
+  function onSelectSession(slug, sessionId) {
+    window.location.hash = sessionHash(slug, sessionId);
+  }
+
+  function stopOverview() {
+    if (overviewStream) {
+      overviewStream.close();
+      overviewStream = null;
     }
+    if (overviewTimer !== null) {
+      clearInterval(overviewTimer);
+      overviewTimer = null;
+    }
+    overviewModel = null;
+    overviewDirty = false;
   }
 
   function stopStream() {
@@ -1014,31 +1222,40 @@ export function main() {
     }
   }
 
-  async function refreshPicker() {
-    let sessions;
-    try {
-      const res = await fetch('/api/sessions');
-      sessions = await res.json();
-    } catch {
-      sessions = [];
-    }
-    renderPicker(pickerEl, sessions, (slug, sessionId) => {
-      window.location.hash = sessionHash(slug, sessionId);
-    }, Date.now());
-  }
-
-  function showPicker() {
+  function showOverview() {
+    stopOverview();
     stopStream();
     sessionEl.hidden = true;
     pickerEl.hidden = false;
-    refreshPicker();
-    if (pickerTimer === null) {
-      pickerTimer = setInterval(refreshPicker, 5000);
-    }
+
+    overviewModel = createOverviewModel();
+    overviewDirty = false;
+    renderOverview(pickerEl, overviewModel, onSelectSession);
+
+    const source = new EventSource('/api/overview');
+    overviewStream = source;
+    source.onmessage = (msg) => {
+      let ev;
+      try {
+        ev = JSON.parse(msg.data);
+      } catch {
+        return;
+      }
+      const change = applyOverviewEvent(overviewModel, ev);
+      if (change) overviewDirty = true;
+    };
+
+    // Busy sessions can emit many events per second; coalesce into a
+    // single re-render per tick rather than rendering per event.
+    overviewTimer = setInterval(() => {
+      if (!overviewDirty) return;
+      overviewDirty = false;
+      renderOverview(pickerEl, overviewModel, onSelectSession);
+    }, 1000);
   }
 
   function showSession(slug, sessionId) {
-    stopPicker();
+    stopOverview();
     stopStream();
     pickerEl.hidden = true;
     sessionEl.hidden = false;
@@ -1068,7 +1285,7 @@ export function main() {
     if (parsed.name === 'session') {
       showSession(parsed.slug, parsed.sessionId);
     } else {
-      showPicker();
+      showOverview();
     }
   }
 
