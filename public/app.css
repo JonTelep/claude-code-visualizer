@@ -72,6 +72,30 @@ a {
   align-self: center;
 }
 
+.notify-toggle {
+  align-self: center;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  padding: 8px 12px;
+  margin-left: auto;
+}
+
+.notify-toggle:hover,
+.notify-toggle:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.notify-toggle-on {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
 .stat-tile {
   background: var(--panel);
   border: 1px solid var(--border);
@@ -236,6 +260,10 @@ a {
   outline: none;
 }
 
+.session-card.needs-attention {
+  border-color: var(--error);
+}
+
 .card-title {
   font-weight: 600;
   font-size: 16px;
@@ -344,6 +372,17 @@ a {
 @keyframes pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.4; }
+}
+
+.attention-badge {
+  display: inline-block;
+  background: var(--error);
+  color: white;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 4px;
 }
 
 /* ---------------- Session view ---------------- */

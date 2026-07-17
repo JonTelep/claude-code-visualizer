@@ -188,6 +188,37 @@ export function applyEvent(model, event) {
 // ---------------------------------------------------------------------
 
 /**
+ * A running tool chip older than this is considered stuck -- almost always
+ * a permission prompt or a hung command waiting on the user.
+ */
+export const ATTENTION_AFTER_MS = 120_000;
+
+/**
+ * Does this session model need the user's attention right now? True when
+ * any agent has a `status: 'running'` item whose `ts` is more than
+ * `ATTENTION_AFTER_MS` in the past. Deliberately does not consider
+ * liveness -- session models (`createModel()`) carry no `live` field; that
+ * lives on the overview's snapshot objects, so callers must gate this on
+ * `session.live` themselves (only the live grid renders a badge, never
+ * history entries).
+ * @param {object} sessionModel a per-session model (see createModel)
+ * @param {number} nowMs
+ * @returns {boolean}
+ */
+export function needsAttention(sessionModel, nowMs) {
+  if (!sessionModel || !(sessionModel.agents instanceof Map)) return false;
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  for (const agent of sessionModel.agents.values()) {
+    for (const item of agent.items) {
+      if (item.kind !== 'tool' || item.status !== 'running') continue;
+      const ts = Date.parse(item.ts);
+      if (Number.isFinite(ts) && now - ts > ATTENTION_AFTER_MS) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Hand-rolled relative time ("2m ago"), no date library.
  * @param {number} mtimeMs
  * @param {number} nowMs
@@ -523,6 +554,28 @@ export function runningAgentCount(model) {
 }
 
 /**
+ * Does any live session currently have a tool still running? Used to
+ * decide whether the overview's coalesced 1s render timer should treat a
+ * tick as dirty even without a new event -- a running tool's age (and
+ * therefore its `needsAttention` verdict) changes purely with the clock.
+ * @param {object} model
+ * @returns {boolean}
+ */
+function hasLiveRunningTools(model) {
+  if (!Array.isArray(model.sessions)) return false;
+  for (const session of model.sessions) {
+    if (!session || session.live !== true) continue;
+    const key = `${session.projectSlug}/${session.sessionId}`;
+    const sessionModel = model.sessionModels.get(key);
+    if (!sessionModel) continue;
+    for (const agent of sessionModel.agents.values()) {
+      if (agent.runningTools > 0) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Sum input+output token totals across live sessions only (per the latest
  * snapshot). Dead sessions carry no token data -- the overview only tails
  * live sessions, so a dead session's per-session model, if any survives in
@@ -749,6 +802,43 @@ export function saveGlowOverrides(storage, overrides) {
   }
 }
 
+const NOTIFY_STORAGE_KEY = 'vcc.notify';
+
+/**
+ * Load the opt-in browser-notification flag. Never throws: missing key,
+ * a throwing storage (localStorage can throw in private browsing modes),
+ * or a storage without `getItem` all read as disabled.
+ * @param {{getItem: (key:string) => string|null}|null|undefined} storage
+ * @returns {boolean}
+ */
+export function loadNotifyEnabled(storage) {
+  try {
+    if (!storage || typeof storage.getItem !== 'function') return false;
+    return storage.getItem(NOTIFY_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Persist the opt-in browser-notification flag: `'1'` under
+ * `vcc.notify` when enabled, key removed when disabled. Never throws.
+ * @param {{setItem: (key:string, value:string) => void, removeItem: (key:string) => void}|null|undefined} storage
+ * @param {boolean} enabled
+ */
+export function saveNotifyEnabled(storage, enabled) {
+  try {
+    if (!storage) return;
+    if (enabled) {
+      if (typeof storage.setItem === 'function') storage.setItem(NOTIFY_STORAGE_KEY, '1');
+    } else if (typeof storage.removeItem === 'function') {
+      storage.removeItem(NOTIFY_STORAGE_KEY);
+    }
+  } catch {
+    // localStorage can throw (e.g. private browsing, quota) -- never propagate.
+  }
+}
+
 // ---------------------------------------------------------------------
 // DOM layer -- everything below touches document/window, but only ever
 // from inside functions, never at module-evaluation time.
@@ -875,8 +965,8 @@ function buildSubagentList(nodes, nested) {
   return wrap;
 }
 
-function buildSessionCard(session, model, onSelect, nowMs) {
-  const card = el('div', 'session-card');
+function buildSessionCard(session, model, onSelect, nowMs, attention) {
+  const card = el('div', `session-card${attention ? ' needs-attention' : ''}`);
   card.setAttribute('role', 'button');
   card.setAttribute('tabindex', '0');
 
@@ -886,6 +976,11 @@ function buildSessionCard(session, model, onSelect, nowMs) {
     const badge = el('span', 'live-badge');
     badge.appendChild(text('LIVE'));
     titleLine.appendChild(badge);
+  }
+  if (attention) {
+    const attentionBadge = el('span', 'attention-badge');
+    attentionBadge.appendChild(text('NEEDS INPUT'));
+    titleLine.appendChild(attentionBadge);
   }
   card.appendChild(titleLine);
 
@@ -1009,6 +1104,63 @@ function buildHistoryPanel(sessions, onSelect, nowMs) {
 }
 
 /**
+ * Fire a one-off "needs input" notification for a false->true attention
+ * transition. Guarded end to end: no-ops unless the user opted in
+ * (`notify.enabled`, backed by the `vcc.notify` localStorage key) AND the
+ * `Notification` API exists AND permission is already `'granted'` -- so
+ * Node tests and browsers without the API never throw, and nothing ever
+ * fires without both the opt-in and the permission grant.
+ * @param {{enabled: boolean}} notify
+ * @param {{title?: string, projectSlug: string, sessionId: string}} session
+ */
+function maybeNotify(notify, session) {
+  if (!notify || !notify.enabled) return;
+  if (typeof Notification === 'undefined') return;
+  if (Notification.permission !== 'granted') return;
+  const body = session && session.title ? session.title : `${session.projectSlug}/${session.sessionId}`;
+  try {
+    new Notification('Claude Code needs input', { body });
+  } catch {
+    // Never let a notification failure break rendering.
+  }
+}
+
+/**
+ * Build the opt-in "🔔" notification toggle for the overview topbar.
+ * Off -> on: requests permission; only persists (and enables) on
+ * `'granted'`. On -> off: clears the flag immediately, no permission
+ * dance needed. `onChange` is called after either transition so the
+ * caller (renderOverview) can rebuild with the new state reflected.
+ * @param {{enabled: boolean, storage: object|null}} notify
+ * @param {() => void} onChange
+ * @returns {Node}
+ */
+function buildNotifyToggle(notify, onChange) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = `notify-toggle${notify.enabled ? ' notify-toggle-on' : ''}`;
+  btn.setAttribute('aria-label', 'Toggle browser notifications for sessions that need input');
+  btn.appendChild(text('🔔'));
+  btn.addEventListener('click', () => {
+    if (notify.enabled) {
+      notify.enabled = false;
+      saveNotifyEnabled(notify.storage, false);
+      onChange();
+      return;
+    }
+    if (typeof Notification === 'undefined' || typeof Notification.requestPermission !== 'function') return;
+    Notification.requestPermission().then((permission) => {
+      if (permission === 'granted') {
+        notify.enabled = true;
+        saveNotifyEnabled(notify.storage, true);
+        onChange();
+      }
+    });
+  });
+  return btn;
+}
+
+/**
  * Render the overview dashboard into `container`: a top bar with two stat
  * tiles, a left date-grouped history list of non-live sessions, a grid of
  * live-session cards, and a skill-usage sidebar. A full
@@ -1022,13 +1174,23 @@ function buildHistoryPanel(sessions, onSelect, nowMs) {
  *   caller across repeated renders so overrides survive this view's full
  *   rebuild-per-call pattern; defaults to a fresh load from
  *   `window.localStorage` when omitted (e.g. direct test calls).
+ * @param {{enabled: boolean, storage: object|null, lastAttention: Map<string, boolean>}} [notifyState]
+ *   held by the caller across repeated renders, exactly like `glowState`:
+ *   created once per mount (in `showOverview`) so the per-session
+ *   last-known attention state and the notify-enabled flag survive this
+ *   view's full rebuild-per-call pattern. A module-level object would
+ *   leak across remounts and could suppress or double-fire notifications;
+ *   defaults to a fresh, disabled, memory-only state when omitted (e.g.
+ *   direct test calls that don't care about notifications).
  */
-export function renderOverview(container, model, onSelect, glowState) {
+export function renderOverview(container, model, onSelect, glowState, notifyState) {
   clearChildren(container);
   const nowMs = Date.now();
   const glowOverrides = glowState && glowState.overrides ? glowState.overrides : loadGlowOverrides(glowStorageOf());
   const glowStorage = glowState && 'storage' in glowState ? glowState.storage : glowStorageOf();
   const glowCtx = { overrides: glowOverrides, storage: glowStorage, registry: new Map() };
+  const notify = notifyState || { enabled: false, storage: null, lastAttention: new Map() };
+  if (!(notify.lastAttention instanceof Map)) notify.lastAttention = new Map();
 
   const body = el('div', 'overview-body');
 
@@ -1051,6 +1213,9 @@ export function renderOverview(container, model, onSelect, glowState) {
   topbar.appendChild(buildStatTile(runningAgentCount(model), 'subagents running'));
   const tokens = totalTokens(model);
   topbar.appendChild(buildStatTile(formatTokens(tokens.input + tokens.output), 'TOKENS (LIVE)'));
+  topbar.appendChild(
+    buildNotifyToggle(notify, () => renderOverview(container, model, onSelect, glowState, notify)),
+  );
   mainCol.appendChild(topbar);
 
   const grid = el('div', 'overview-grid');
@@ -1060,7 +1225,17 @@ export function renderOverview(container, model, onSelect, glowState) {
     grid.appendChild(empty);
   } else {
     for (const session of liveSessions) {
-      grid.appendChild(buildSessionCard(session, model, onSelect, nowMs));
+      const key = `${session.projectSlug}/${session.sessionId}`;
+      const sessionModel = model.sessionModels.get(key);
+      const attention = sessionModel ? needsAttention(sessionModel, nowMs) : false;
+
+      const wasAttention = notify.lastAttention.get(key) === true;
+      if (attention && !wasAttention) {
+        maybeNotify(notify, session);
+      }
+      notify.lastAttention.set(key, attention);
+
+      grid.appendChild(buildSessionCard(session, model, onSelect, nowMs, attention));
     }
   }
   mainCol.appendChild(grid);
@@ -1747,7 +1922,15 @@ export function main() {
     // mount's lifetime so a color chosen mid-session survives every
     // subsequent full rebuild.
     const glowState = { overrides: loadGlowOverrides(glowStorageOf()), storage: glowStorageOf() };
-    renderOverview(pickerEl, overviewModel, onSelectSession, glowState);
+    // Same per-mount-lifetime pattern as glowState: a module-level object
+    // would survive remounts and could suppress or double-fire
+    // notifications after navigating away and back.
+    const notifyState = {
+      enabled: loadNotifyEnabled(glowStorageOf()),
+      storage: glowStorageOf(),
+      lastAttention: new Map(),
+    };
+    renderOverview(pickerEl, overviewModel, onSelectSession, glowState, notifyState);
 
     const source = new EventSource('/api/overview');
     overviewStream = source;
@@ -1763,11 +1946,16 @@ export function main() {
     };
 
     // Busy sessions can emit many events per second; coalesce into a
-    // single re-render per tick rather than rendering per event.
+    // single re-render per tick rather than rendering per event. Attention
+    // state changes with the clock even without new events (a running
+    // tool crosses the 2-minute threshold), so while there's any live
+    // session with a tool still running, treat every tick as dirty --
+    // cheap, since render already rebuilds fully each call.
     overviewTimer = setInterval(() => {
-      if (!overviewDirty) return;
+      const dirty = overviewDirty || hasLiveRunningTools(overviewModel);
+      if (!dirty) return;
       overviewDirty = false;
-      renderOverview(pickerEl, overviewModel, onSelectSession, glowState);
+      renderOverview(pickerEl, overviewModel, onSelectSession, glowState, notifyState);
     }, 1000);
   }
 

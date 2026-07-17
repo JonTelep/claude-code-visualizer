@@ -5,7 +5,7 @@ import path from 'node:path';
 import { readFileSync } from 'node:fs';
 
 import { parseLine, SessionGraph } from '../lib/parser.js';
-import { installDomStub, StubEventSource } from './dom-stub.js';
+import { installDomStub, StubEventSource, StubNotification } from './dom-stub.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_PROJECTS_DIR = path.join(__dirname, 'fixtures', 'sample-project');
@@ -749,4 +749,170 @@ test('ui-dom: formatTokens covers the compact-notation boundaries', async () => 
   assert.equal(mod.formatTokens(12345), '12.3k');
   assert.equal(mod.formatTokens(1_000_000), '1M');
   assert.equal(mod.formatTokens(4_200_000), '4.2M');
+});
+
+test('ui-dom: needs-attention badge only appears for live sessions with a stuck running tool, and clears on tool_end', async () => {
+  const stub = installDomStub();
+
+  try {
+    const pickerDiv = stub.document.createElement('div');
+    pickerDiv.id = 'picker';
+
+    const mod = await import(`../public/app.js?t=${Date.now()}-attention-badge`);
+
+    const LIVE_ID = SESSION_ID;
+    const DEAD_ID = 'bbbb1111-2222-3333-4444-555566667777';
+    const stuckTs = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+
+    const model = mod.createOverviewModel();
+    mod.applyOverviewEvent(model, {
+      type: 'sessions_snapshot',
+      sessions: [
+        { projectSlug: SLUG, sessionId: LIVE_ID, title: 'Live session', cwd: '/home/user/demo', mtimeMs: Date.now(), sizeBytes: 1, live: true },
+        { projectSlug: SLUG, sessionId: DEAD_ID, title: 'Dead session', cwd: '/home/user/demo2', mtimeMs: Date.now() - 3600_000, sizeBytes: 1, live: false },
+      ],
+    });
+
+    // Both the live and the dead session get a running tool stuck 3 minutes
+    // in the past -- only the live one may ever render a badge.
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: { type: 'tool_start', source: 'main', ts: stuckTs, toolUseId: 'toolu_stuck_live', name: 'Bash', input: {} },
+    });
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: DEAD_ID,
+      event: { type: 'tool_start', source: 'main', ts: stuckTs, toolUseId: 'toolu_stuck_dead', name: 'Bash', input: {} },
+    });
+
+    mod.renderOverview(pickerDiv, model, () => {});
+
+    const badges = pickerDiv.querySelectorAll('.attention-badge');
+    assert.equal(badges.length, 1, 'only the live session with a stuck tool may show the badge');
+    assert.equal(badges[0].textContent, 'NEEDS INPUT');
+
+    const liveCard = pickerDiv.querySelector('.session-card');
+    assert.ok(liveCard.className.includes('needs-attention'), 'the live card must carry the needs-attention class');
+
+    const historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 1, 'the dead session still renders only as a plain history entry');
+    assert.equal(
+      historyEntries[0].querySelectorAll('.attention-badge').length,
+      0,
+      'a dead session with an old running item in its model must never render a badge -- liveness is gated at the call site'
+    );
+
+    // End the stuck tool on the live session -- the badge must clear on the next render.
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: { type: 'tool_end', source: 'main', ts: new Date().toISOString(), toolUseId: 'toolu_stuck_live', isError: false, result: 'done' },
+    });
+    mod.renderOverview(pickerDiv, model, () => {});
+
+    assert.equal(pickerDiv.querySelectorAll('.attention-badge').length, 0, 'the badge must clear once the stuck tool ends');
+    assert.ok(!pickerDiv.querySelector('.session-card').className.includes('needs-attention'));
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: opt-in bell toggle persists in localStorage and gates browser notifications to exactly one per attention transition', async () => {
+  const stub = installDomStub();
+
+  try {
+    const pickerDiv = stub.document.createElement('div');
+    pickerDiv.id = 'picker';
+
+    const mod = await import(`../public/app.js?t=${Date.now()}-notify-flow`);
+
+    const model = mod.createOverviewModel();
+    mod.applyOverviewEvent(model, {
+      type: 'sessions_snapshot',
+      sessions: [
+        { projectSlug: SLUG, sessionId: SESSION_ID, title: 'Live session', cwd: '/home/user/demo', mtimeMs: Date.now(), sizeBytes: 1, live: true },
+      ],
+    });
+
+    // A fresh (not yet stuck) running tool.
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: SESSION_ID,
+      event: { type: 'tool_start', source: 'main', ts: new Date().toISOString(), toolUseId: 'toolu_a', name: 'Bash', input: {} },
+    });
+
+    const glowState = { overrides: {}, storage: stub.localStorage };
+    const notifyState = { enabled: false, storage: stub.localStorage, lastAttention: new Map() };
+
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+    assert.equal(StubNotification.instances.length, 0, 'no attention transition has happened yet');
+
+    // Age the running tool past the threshold, as if the clock had moved on
+    // with no new events -- while notifications are still opt-out (disabled).
+    const key = `${SLUG}/${SESSION_ID}`;
+    const runningItemA = model.sessionModels.get(key).agents.get('main').items.find((i) => i.toolUseId === 'toolu_a');
+    runningItemA.ts = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+    assert.equal(StubNotification.instances.length, 0, 'with vcc.notify unset, an attention transition fires zero notifications');
+
+    // Toggle the bell on -- the stub grants permission -- and persist the opt-in.
+    const bell = pickerDiv.querySelector('.notify-toggle');
+    assert.ok(bell, 'expected a bell toggle button in the overview topbar');
+    bell.dispatchEvent('click', {});
+    await tick(5);
+
+    assert.equal(notifyState.enabled, true, 'granted permission must enable notifications');
+    assert.equal(stub.localStorage.getItem('vcc.notify'), '1', 'enabling must persist vcc.notify=1');
+    assert.equal(StubNotification.instances.length, 0, 'toggling on alone (attention already true) must not itself fire a notification');
+
+    // Clear the stuck tool, then get a fresh one stuck -- this is a genuine
+    // false->true transition with notifications now enabled.
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: SESSION_ID,
+      event: { type: 'tool_end', source: 'main', ts: new Date().toISOString(), toolUseId: 'toolu_a', isError: false, result: 'done' },
+    });
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+    assert.equal(StubNotification.instances.length, 0, 'clearing attention must not itself fire a notification');
+
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: SESSION_ID,
+      event: {
+        type: 'tool_start',
+        source: 'main',
+        ts: new Date(Date.now() - 3 * 60 * 1000).toISOString(),
+        toolUseId: 'toolu_b',
+        name: 'Bash',
+        input: {},
+      },
+    });
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+
+    assert.equal(StubNotification.instances.length, 1, 'the false->true transition must fire exactly one notification');
+    assert.equal(StubNotification.instances[0].title, 'Claude Code needs input');
+    assert.match(StubNotification.instances[0].options.body, /Live session/);
+
+    // A second render with the same still-stuck tool must dedupe.
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+    assert.equal(StubNotification.instances.length, 1, 'a second render with the same stuck tool must not fire again');
+
+    // Toggle the bell off -- the key must be removed, no permission dance needed.
+    const bellOff = pickerDiv.querySelector('.notify-toggle');
+    bellOff.dispatchEvent('click', {});
+    await tick(2);
+
+    assert.equal(notifyState.enabled, false, 'toggling off must disable notifications immediately');
+    assert.equal(stub.localStorage.getItem('vcc.notify'), null, 'disabling must remove the vcc.notify key');
+  } finally {
+    stub.restore();
+  }
 });

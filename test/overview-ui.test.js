@@ -19,6 +19,8 @@ import {
   createModel,
   applyEvent,
   totalTokens,
+  needsAttention,
+  ATTENTION_AFTER_MS,
 } from '../public/app.js';
 
 const SLUG = '-home-user-demo';
@@ -345,4 +347,68 @@ test('overview-ui: skillCountsSorted merges availableSkills as zero-count rows, 
     ['alpha', 0],
     ['verify', 0],
   ]);
+});
+
+test('overview-ui: needsAttention scans running-item age only, deliberately ignoring liveness', () => {
+  const now = Date.parse('2024-01-01T00:10:00.000Z');
+
+  // A running item aged 3 minutes past the threshold -> true.
+  const stuckModel = createModel();
+  applyEvent(stuckModel, {
+    type: 'tool_start',
+    source: 'main',
+    ts: '2024-01-01T00:07:00.000Z', // 3 minutes before `now`
+    toolUseId: 't1',
+    name: 'Bash',
+    input: {},
+  });
+  assert.equal(needsAttention(stuckModel, now), true, 'a running item older than ATTENTION_AFTER_MS must flag attention');
+
+  // A running item aged only 1 minute -> false.
+  const freshModel = createModel();
+  applyEvent(freshModel, {
+    type: 'tool_start',
+    source: 'main',
+    ts: '2024-01-01T00:09:00.000Z', // 1 minute before `now`
+    toolUseId: 't2',
+    name: 'Bash',
+    input: {},
+  });
+  assert.equal(needsAttention(freshModel, now), false, 'a running item younger than ATTENTION_AFTER_MS must not flag attention');
+
+  // Only settled (non-running) items, however old -> false.
+  const settledModel = createModel();
+  applyEvent(settledModel, {
+    type: 'tool_start',
+    source: 'main',
+    ts: '2024-01-01T00:00:00.000Z',
+    toolUseId: 't3',
+    name: 'Bash',
+    input: {},
+  });
+  applyEvent(settledModel, {
+    type: 'tool_end',
+    source: 'main',
+    ts: '2024-01-01T00:00:05.000Z',
+    toolUseId: 't3',
+    isError: false,
+    result: 'ok',
+  });
+  assert.equal(needsAttention(settledModel, now), false, 'a settled item must never flag attention, no matter its age');
+
+  // Exactly at the boundary is not "more than" the threshold -> false.
+  const boundaryModel = createModel();
+  applyEvent(boundaryModel, {
+    type: 'tool_start',
+    source: 'main',
+    ts: new Date(now - ATTENTION_AFTER_MS).toISOString(),
+    toolUseId: 't4',
+    name: 'Bash',
+    input: {},
+  });
+  assert.equal(needsAttention(boundaryModel, now), false, 'exactly ATTENTION_AFTER_MS is not "more than" the threshold');
+
+  // needsAttention takes no opinion on liveness -- it has no `live` field
+  // to consult; that gate belongs entirely to the call site.
+  assert.equal('live' in stuckModel, false, 'session models must carry no live field');
 });

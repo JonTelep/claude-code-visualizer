@@ -14,9 +14,12 @@ Code itself.
 
 ## Features
 
-- **Overview dashboard** (`/`): stat tiles for live sessions and running subagents, a grid of
-  session cards (live ones show their current tool activity), and a sidebar counting skill
-  usage by name — all streaming live over SSE.
+- **Overview dashboard** (`/`): stat tiles for live sessions, running subagents, and live
+  token usage, a grid of session cards (live ones show their current tool activity), and a
+  sidebar counting skill usage by name — all streaming live over SSE. A session with a tool
+  stuck running past 2 minutes (almost always a permission prompt) gets a "NEEDS INPUT"
+  badge; opt in via the topbar's bell toggle to also get a browser notification the moment a
+  session first needs you.
 - **Session flow board** (click any card): one column per agent (main agent plus every
   spawned subagent), a chronological timeline of tool/skill chips per column, and SVG edges
   linking each subagent to the `Agent` tool call that spawned it.
@@ -89,7 +92,7 @@ and `make stop` (safely stops the recorded server, verifying its identity first)
 ## Test it
 
 ```sh
-make test           # full suite: 114 tests, must exit cleanly
+make test           # full suite: 117 tests, must exit cleanly
 make check          # syntax-gate public/app.js only
 ```
 
