@@ -7,7 +7,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promises as fsp, unlinkSync } from 'node:fs';
+import { promises as fsp, unlinkSync, statSync } from 'node:fs';
 
 import { listSessions } from './lib/sessions.js';
 import { listSkills } from './lib/skills.js';
@@ -18,6 +18,18 @@ import { writeState, stateFilePath } from './lib/state.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const PUBLIC_ROOT_WITH_SEP = path.resolve(PUBLIC_DIR) + path.sep;
+
+// Captured once at module load: lets /api/health report when this process's
+// source was last modified on disk, so ensure-server can detect "server is
+// running, but on old code" after a git pull.
+const SOURCE_MTIME_MS = (() => {
+  try {
+    return statSync(fileURLToPath(import.meta.url)).mtimeMs;
+  } catch {
+    return 0;
+  }
+})();
+const STARTED_AT_MS = Date.now();
 
 const SAFE_PARAM = /^[A-Za-z0-9._-]+$/;
 const KEEPALIVE_MS = 15000;
@@ -248,7 +260,13 @@ function requestListener(projectsDir, skillsDir, getActiveStreams, incStreams, d
     }
 
     if (pathname === '/api/health') {
-      sendJson(res, 200, { ok: true, app: 'visualize-claude-code', pid: process.pid });
+      sendJson(res, 200, {
+        ok: true,
+        app: 'visualize-claude-code',
+        pid: process.pid,
+        startedAtMs: STARTED_AT_MS,
+        sourceMtimeMs: SOURCE_MTIME_MS,
+      });
       return;
     }
 

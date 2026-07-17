@@ -14,9 +14,14 @@
 // and the /visualize skill.
 
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { readState, stateFilePath } from '../lib/state.js';
 import { probeHealth } from '../lib/health.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SERVER_PATH = path.join(__dirname, '..', 'server.js');
 
 const KILL_POLL_INTERVAL_MS = 100;
 const KILL_POLL_BUDGET_MS = 5000;
@@ -73,7 +78,9 @@ async function statusCmd() {
 
   const body = await probeHealth(state.port);
   if (body && body.app === 'visualize-claude-code') {
-    process.stdout.write(`running: http://localhost:${state.port} (pid ${state.pid})\n`);
+    const stale = typeof body.sourceMtimeMs !== 'number' || body.sourceMtimeMs < fs.statSync(SERVER_PATH).mtimeMs;
+    const label = stale ? 'running (stale code)' : 'running';
+    process.stdout.write(`${label}: http://localhost:${state.port} (pid ${state.pid})\n`);
     return 0;
   }
 

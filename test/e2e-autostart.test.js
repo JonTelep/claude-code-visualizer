@@ -58,11 +58,12 @@ test('e2e: GET /api/health identifies the running process', async () => {
 
     const res = await get(handle.port, '/api/health');
     assert.equal(res.statusCode, 200);
-    assert.deepEqual(JSON.parse(res.body), {
-      ok: true,
-      app: 'visualize-claude-code',
-      pid: process.pid,
-    });
+    const body = JSON.parse(res.body);
+    assert.equal(body.ok, true);
+    assert.equal(body.app, 'visualize-claude-code');
+    assert.equal(body.pid, process.pid);
+    assert.equal(typeof body.startedAtMs, 'number');
+    assert.equal(typeof body.sourceMtimeMs, 'number');
   } finally {
     if (handle) await new Promise((resolve) => handle.server.close(resolve));
     await rm(tmpDir, { recursive: true, force: true });
@@ -345,6 +346,154 @@ test('e2e: ensure-server recovers from a crashed spawner (lock aged 7s, past 10s
     assert.ok(!fs.existsSync(lockPath), 'lock file cleaned up');
   } finally {
     await killAndWait(pid);
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Staleness detection (Phase 4 Prompt 3)
+// ---------------------------------------------------------------------------
+
+/**
+ * Spawn a child process impersonating an old (or pre-Phase-4) visualizer
+ * server: it serves /api/health on 127.0.0.1:0 with a fixed, ancient
+ * sourceMtimeMs of 1 (older than any real file) — or, if `omitSourceMtimeMs`
+ * is set, no sourceMtimeMs field at all, impersonating a pre-Phase-4 server.
+ * It never touches the repo's real server.js mtime; it's just an inline
+ * script standing in for "old code, still running."
+ *
+ * Readiness handshake: the child prints exactly one line (its OS-assigned
+ * port) to stdout from the `listen` callback. The caller must read and parse
+ * that line (bounded timeout, no retry loop) before trusting the port —
+ * never race the listen callback.
+ *
+ * @param {{omitSourceMtimeMs?: boolean}} [opts]
+ * @returns {Promise<{child: import('node:child_process').ChildProcess, port: number}>}
+ */
+function spawnImpostorServer({ omitSourceMtimeMs = false } = {}) {
+  const bodyExpr = omitSourceMtimeMs
+    ? "{ ok: true, app: 'visualize-claude-code', pid: process.pid, startedAtMs: 1 }"
+    : "{ ok: true, app: 'visualize-claude-code', pid: process.pid, startedAtMs: 1, sourceMtimeMs: 1 }";
+  const script = `
+    const http = require('node:http');
+    const body = JSON.stringify(${bodyExpr});
+    const server = http.createServer((req, res) => {
+      if (req.url === '/api/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(body);
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    server.listen(0, '127.0.0.1', () => {
+      console.log(server.address().port);
+    });
+  `;
+
+  const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  const port = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('impostor server did not print its port within 5s'));
+    }, 5000);
+    let buf = '';
+    function onData(chunk) {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      clearTimeout(timer);
+      child.stdout.off('data', onData);
+      resolve(Number(buf.slice(0, nl).trim()));
+    }
+    child.stdout.on('data', onData);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  return port.then((resolvedPort) => ({ child, port: resolvedPort }));
+}
+
+test('e2e: ensure-server restarts a healthy but stale server', async () => {
+  const ctx = await makeHermeticEnv();
+  let impostor;
+  let newPid;
+  try {
+    impostor = await spawnImpostorServer();
+
+    fs.writeFileSync(
+      ctx.stateFile,
+      JSON.stringify({ port: impostor.port, pid: impostor.child.pid, startedAt: new Date().toISOString() })
+    );
+
+    const result = await runEnsure(ctx.env);
+    assert.equal(result.stdout.trim().split('\n').length, 1, 'exactly one stdout line');
+    assert.match(result.stdout.trim(), /^http:\/\/localhost:\d+$/);
+    const printedPort = Number(result.stdout.trim().match(/:(\d+)$/)[1]);
+    assert.notEqual(printedPort, impostor.port, 'a fresh server was spawned on a new port');
+
+    await waitForProcessExit(impostor.child.pid, 5000);
+
+    const state = await readStateFile(ctx.stateFile);
+    assert.ok(state);
+    assert.notEqual(state.pid, impostor.child.pid, 'state file now names the new server');
+    newPid = state.pid;
+  } finally {
+    await killAndWait(newPid);
+    if (impostor) await killAndWait(impostor.child.pid).catch(() => {});
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: ensure-server treats a missing sourceMtimeMs (pre-Phase-4 server) as stale', async () => {
+  const ctx = await makeHermeticEnv();
+  let impostor;
+  let newPid;
+  try {
+    impostor = await spawnImpostorServer({ omitSourceMtimeMs: true });
+
+    fs.writeFileSync(
+      ctx.stateFile,
+      JSON.stringify({ port: impostor.port, pid: impostor.child.pid, startedAt: new Date().toISOString() })
+    );
+
+    const result = await runEnsure(ctx.env);
+    assert.equal(result.stdout.trim().split('\n').length, 1, 'exactly one stdout line');
+    assert.match(result.stdout.trim(), /^http:\/\/localhost:\d+$/);
+    const printedPort = Number(result.stdout.trim().match(/:(\d+)$/)[1]);
+    assert.notEqual(printedPort, impostor.port, 'a fresh server was spawned on a new port');
+
+    await waitForProcessExit(impostor.child.pid, 5000);
+
+    const state = await readStateFile(ctx.stateFile);
+    assert.ok(state);
+    assert.notEqual(state.pid, impostor.child.pid, 'state file now names the new server');
+    newPid = state.pid;
+  } finally {
+    await killAndWait(newPid);
+    if (impostor) await killAndWait(impostor.child.pid).catch(() => {});
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: server-ctl status reports stale code against an impostor old server', async () => {
+  const ctx = await makeHermeticEnv();
+  let impostor;
+  try {
+    impostor = await spawnImpostorServer();
+
+    fs.writeFileSync(
+      ctx.stateFile,
+      JSON.stringify({ port: impostor.port, pid: impostor.child.pid, startedAt: new Date().toISOString() })
+    );
+
+    const result = await runCtl(ctx.env, 'status');
+    assert.equal(result.code, 0);
+    assert.match(result.stdout.trim(), /^running \(stale code\): http:\/\/localhost:\d+ \(pid \d+\)$/);
+  } finally {
+    if (impostor) await killAndWait(impostor.child.pid).catch(() => {});
     await cleanupHermeticEnv(ctx);
   }
 });
