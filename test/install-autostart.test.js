@@ -300,6 +300,9 @@ test('skill install: renders SKILL.md with no __REPO_DIR__ remaining and a worki
     assert.ok(fs.existsSync(extractedEnsurePath));
     const repoDirFromCommand = path.dirname(path.dirname(extractedEnsurePath));
     assert.ok(fs.existsSync(path.join(repoDirFromCommand, 'scripts', 'ensure-server.js')));
+
+    assert.ok(rendered.includes('--cwd "$PWD"'), 'rendered command passes --cwd "$PWD"');
+    assert.ok(rendered.includes('scripts/ensure-server.js'), 'ours-detection/uninstall marker string survives');
   });
 });
 

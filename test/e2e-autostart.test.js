@@ -25,6 +25,9 @@ const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_PROJECTS_DIR = path.join(__dirname, 'fixtures', 'sample-project');
+const FIXTURE_SLUG = '-home-user-demo';
+const FIXTURE_CWD = '/home/user/demo';
+const FIXTURE_SESSION_ID = 'aaaa1111-2222-3333-4444-555566667777';
 const REPO_ROOT = path.join(__dirname, '..');
 const ENSURE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'ensure-server.js');
 const SERVER_CTL_SCRIPT = path.join(REPO_ROOT, 'scripts', 'server-ctl.js');
@@ -143,8 +146,8 @@ async function killAndWait(pid, signal = 'SIGTERM') {
   await waitForProcessExit(pid);
 }
 
-function runEnsure(env) {
-  return execFileAsync(process.execPath, [ENSURE_SCRIPT], { env, cwd: os.tmpdir() });
+function runEnsure(env, args = []) {
+  return execFileAsync(process.execPath, [ENSURE_SCRIPT, ...args], { env, cwd: os.tmpdir() });
 }
 
 /**
@@ -744,6 +747,72 @@ test('e2e: a live session prevents reaping', async () => {
     child = null;
   } finally {
     if (child) child.kill('SIGKILL');
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// --cwd deep-link coverage (Prompt 7)
+// ---------------------------------------------------------------------------
+
+test('e2e: ensure-server --cwd prints a deep link to the matching session (spawn path)', async () => {
+  const ctx = await makeHermeticEnv();
+  let pid;
+  try {
+    const result = await runEnsure(ctx.env, ['--cwd', FIXTURE_CWD]);
+    assert.equal(result.stdout.trim().split('\n').length, 1, 'exactly one stdout line');
+    assert.match(
+      result.stdout.trim(),
+      new RegExp(`^http://localhost:\\d+/#/s/${FIXTURE_SLUG}/${FIXTURE_SESSION_ID}$`)
+    );
+
+    const state = await readStateFile(ctx.stateFile);
+    assert.ok(state, 'state file written');
+    pid = state.pid;
+  } finally {
+    await killAndWait(pid);
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: ensure-server --cwd prints a deep link against an already-healthy server (fast path)', async () => {
+  const ctx = await makeHermeticEnv();
+  let pid;
+  try {
+    const first = await runEnsure(ctx.env);
+    assert.match(first.stdout.trim(), /^http:\/\/localhost:\d+$/);
+
+    const state1 = await readStateFile(ctx.stateFile);
+    assert.ok(state1, 'state file written after first run');
+    pid = state1.pid;
+
+    const second = await runEnsure(ctx.env, ['--cwd', FIXTURE_CWD]);
+    assert.match(
+      second.stdout.trim(),
+      new RegExp(`^http://localhost:\\d+/#/s/${FIXTURE_SLUG}/${FIXTURE_SESSION_ID}$`)
+    );
+
+    const state2 = await readStateFile(ctx.stateFile);
+    assert.equal(state2.pid, pid, 'nothing respawned — pid unchanged');
+  } finally {
+    await killAndWait(pid);
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: ensure-server --cwd with no matching project prints the plain URL', async () => {
+  const ctx = await makeHermeticEnv();
+  let pid;
+  try {
+    const result = await runEnsure(ctx.env, ['--cwd', '/no/such/project']);
+    assert.equal(result.stdout.trim().split('\n').length, 1, 'exactly one stdout line');
+    assert.match(result.stdout.trim(), /^http:\/\/localhost:\d+$/);
+
+    const state = await readStateFile(ctx.stateFile);
+    assert.ok(state, 'state file written');
+    pid = state.pid;
+  } finally {
+    await killAndWait(pid);
     await cleanupHermeticEnv(ctx);
   }
 });

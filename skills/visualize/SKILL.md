@@ -5,10 +5,12 @@ description: Show the visualize-claude-code dashboard URL for viewing live Claud
 
 Run this command with the Bash tool:
 
-    node __REPO_DIR__/scripts/ensure-server.js
+    node __REPO_DIR__/scripts/ensure-server.js --cwd "$PWD"
 
 It is idempotent: it starts the visualizer server only if one is not already
-running, and prints the dashboard URL on stdout either way.
+running, and prints the dashboard URL on stdout either way. When the current
+project has a matching session, the printed URL links directly to that
+session's flow board instead of the plain dashboard.
 
 - On exit 0: present the printed URL to the user as a clickable link and tell
   them the overview dashboard shows all live sessions.

@@ -72,7 +72,8 @@ make uninstall-autostart   # fully reverse it
   with duplicates.
 - Installs a personal `/visualize` skill into `~/.claude/skills/visualize/`, so typing
   `/visualize` (or just asking to see your sessions) in any Claude Code session answers
-  with the dashboard URL, starting the server first if needed.
+  with the dashboard URL, starting the server first if needed — and links straight to the
+  current project's flow board when a matching session is found.
 
 Both edits are surgical — the installer only ever touches the hook/skill it owns, never
 anything else already in your settings or skills directory. The autostarted server also
@@ -92,7 +93,7 @@ and `make stop` (safely stops the recorded server, verifying its identity first)
 ## Test it
 
 ```sh
-make test           # full suite: 119 tests, must exit cleanly
+make test           # full suite: 122 tests, must exit cleanly
 make check          # syntax-gate public/app.js only
 ```
 

@@ -11,6 +11,11 @@
 //
 // Output contract: stdout carries exactly one line in every success path —
 // `http://localhost:<actualPort>` — nothing else. Diagnostics go to stderr.
+//
+// Optional `--cwd <path>` flag: resolves the given cwd to its project slug
+// and, if a matching session is found, appends a `#/s/<slug>/<sessionId>`
+// deep link to the printed URL instead of the plain dashboard URL. Best
+// effort only — any lookup failure degrades silently to the plain URL.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -44,6 +49,94 @@ async function isHealthy(port) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Map a cwd to its project slug: every `/` and `.` becomes `-`
+ * (CONVENTIONS.md:149-150). Deliberately not imported from lib/sessions.js
+ * (cwdFromSlug is the inverse) — that module does directory/file I/O to list
+ * sessions, and dragging it into this launcher for a one-line string
+ * transform isn't worth the coupling.
+ * @param {string} cwd
+ * @returns {string}
+ */
+function slugForCwd(cwd) {
+  return cwd.replace(/[/.]/g, '-');
+}
+
+/**
+ * Parse argv for an optional `--cwd <path>` flag. Ensure-server otherwise
+ * takes no flags.
+ * @param {string[]} argv
+ * @returns {string|null}
+ */
+function parseArgs(argv) {
+  let cwd = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--cwd') {
+      i += 1;
+      cwd = argv[i];
+    }
+  }
+  return cwd;
+}
+
+/**
+ * Best-effort deep link: given a running server's port and the caller's cwd
+ * (from `--cwd`), find that project's most relevant session and return a
+ * `#/s/<slug>/<sessionId>` URL fragment, or null if there's no confident
+ * match. Never throws — every failure (fetch error, timeout, malformed body,
+ * no match) resolves to null so the caller can fall back to the plain URL.
+ * @param {number} port
+ * @param {string} cwd
+ * @returns {Promise<string|null>}
+ */
+async function findSessionDeepLink(port, cwd) {
+  try {
+    const slug = slugForCwd(cwd);
+    const res = await fetch(`http://127.0.0.1:${port}/api/sessions`, {
+      signal: AbortSignal.timeout(500),
+    });
+    if (res.status !== 200) return null;
+    const sessions = await res.json();
+    if (!Array.isArray(sessions)) return null;
+
+    const matches = sessions.filter((s) => s && s.projectSlug === slug);
+    if (matches.length === 0) return null;
+
+    const live = matches.filter((s) => s.live === true);
+    const pool = live.length > 0 ? live : matches;
+    const best = pool.reduce((a, b) => ((b.mtimeMs ?? -Infinity) > (a.mtimeMs ?? -Infinity) ? b : a));
+    if (!best || typeof best.sessionId !== 'string' || typeof best.projectSlug !== 'string') return null;
+
+    return `#/s/${best.projectSlug}/${best.sessionId}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Print the single stdout success line, resolving `--cwd` (if given) into a
+ * deep link to the caller's most relevant session. This is the one place
+ * both success paths in main() print — the deep-link lookup must never turn
+ * a success into a failure, so it is wrapped entirely in try/catch and any
+ * problem degrades silently to the plain URL.
+ * @param {number} port
+ * @param {string|null} cwdFlag
+ */
+async function printSuccess(port, cwdFlag) {
+  if (cwdFlag) {
+    try {
+      const hash = await findSessionDeepLink(port, cwdFlag);
+      if (hash) {
+        process.stdout.write(`http://localhost:${port}/${hash}\n`);
+        return;
+      }
+    } catch {
+      // fall through to the plain URL
+    }
+  }
+  process.stdout.write(`http://localhost:${port}\n`);
 }
 
 /**
@@ -181,10 +274,12 @@ function acquireLock(lockPath) {
 }
 
 async function main() {
+  const cwdFlag = parseArgs(process.argv.slice(2));
+
   // Step 1: is a healthy server already known?
   const existing = await checkExisting();
   if (existing) {
-    process.stdout.write(`http://localhost:${existing.port}\n`);
+    await printSuccess(existing.port, cwdFlag);
     return 0;
   }
 
@@ -221,7 +316,7 @@ async function main() {
           // best-effort cleanup
         }
       }
-      process.stdout.write(`http://localhost:${result.port}\n`);
+      await printSuccess(result.port, cwdFlag);
       return 0;
     }
 
