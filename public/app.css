@@ -266,6 +266,12 @@ a {
   margin-top: 4px;
 }
 
+.card-tokens {
+  color: var(--text-dim);
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 .card-activity {
   display: flex;
   align-items: center;

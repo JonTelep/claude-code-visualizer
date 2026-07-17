@@ -651,9 +651,10 @@ test('ui-dom: renderOverview shows one live card, dead sessions as date-grouped 
     assert.equal(liveBadges.length, 1, 'expected exactly one live badge');
 
     const statNumbers = pickerDiv.querySelectorAll('.stat-tile-number');
-    assert.equal(statNumbers.length, 2);
+    assert.equal(statNumbers.length, 3);
     assert.equal(statNumbers[0].textContent, '1', 'live sessions tile should read 1');
     assert.equal(statNumbers[1].textContent, '1', 'subagents running tile should read 1');
+    assert.equal(statNumbers[2].textContent, '0', 'no usage-bearing events were emitted, so the tokens tile reads 0');
 
     const skillRows = pickerDiv.querySelectorAll('.skill-row');
     assert.equal(skillRows.length, 2, 'used skill plus installed-but-unused skill');
@@ -677,4 +678,75 @@ test('ui-dom: renderOverview shows one live card, dead sessions as date-grouped 
   } finally {
     stub.restore();
   }
+});
+
+test('ui-dom: renderOverview shows a TOKENS (LIVE) stat tile and a per-card token figure once usage-bearing events land', async () => {
+  const stub = installDomStub();
+
+  try {
+    const pickerDiv = stub.document.createElement('div');
+    pickerDiv.id = 'picker';
+
+    const mod = await import(`../public/app.js?t=${Date.now()}-overview-tokens`);
+
+    const model = mod.createOverviewModel();
+    mod.applyOverviewEvent(model, {
+      type: 'sessions_snapshot',
+      sessions: [
+        {
+          projectSlug: SLUG,
+          sessionId: SESSION_ID,
+          title: 'Live session',
+          cwd: '/home/user/demo',
+          mtimeMs: Date.now(),
+          sizeBytes: 512,
+          live: true,
+        },
+      ],
+    });
+
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: SESSION_ID,
+      event: {
+        type: 'assistant_text',
+        source: 'main',
+        ts: '2024-01-01T00:00:00.000Z',
+        uuid: 'u1',
+        text: 'hi',
+        usage: { input: 12000, output: 345, cacheRead: 0, cacheCreate: 0 },
+      },
+    });
+
+    mod.renderOverview(pickerDiv, model, () => {});
+
+    const statTiles = pickerDiv.querySelectorAll('.stat-tile');
+    assert.equal(statTiles.length, 3, 'expected three stat tiles including tokens');
+
+    const statLabels = pickerDiv.querySelectorAll('.stat-tile-label');
+    assert.equal(statLabels[2].textContent, 'TOKENS (LIVE)');
+
+    const statNumbers = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbers[2].textContent, '12.3k', 'formatTokens(12000+345=12345) -> "12.3k"');
+
+    const card = pickerDiv.querySelector('.session-card');
+    assert.ok(card, 'the live session must render a card');
+    const tokensLine = card.querySelector('.card-tokens');
+    assert.ok(tokensLine, 'the card must show a per-session token figure');
+    assert.match(tokensLine.textContent, /12\.3k/);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: formatTokens covers the compact-notation boundaries', async () => {
+  const mod = await import(`../public/app.js?t=${Date.now()}-format-tokens`);
+
+  assert.equal(mod.formatTokens(0), '0');
+  assert.equal(mod.formatTokens(999), '999');
+  assert.equal(mod.formatTokens(1000), '1k');
+  assert.equal(mod.formatTokens(12345), '12.3k');
+  assert.equal(mod.formatTokens(1_000_000), '1M');
+  assert.equal(mod.formatTokens(4_200_000), '4.2M');
 });

@@ -265,6 +265,23 @@ export function formatBytes(bytes) {
 }
 
 /**
+ * Compact token-count formatting: 0-999 as-is, thousands as "12.3k",
+ * millions as "4.2M" -- one decimal place, trailing ".0" stripped.
+ * @param {number} n
+ * @returns {string}
+ */
+export function formatTokens(n) {
+  const value = Number.isFinite(n) && n > 0 ? n : 0;
+  if (value < 1000) return String(value);
+  const format = (v, suffix) => {
+    const rounded = (Math.round(v * 10) / 10).toFixed(1).replace(/\.0$/, '');
+    return `${rounded}${suffix}`;
+  };
+  if (value < 1_000_000) return format(value / 1000, 'k');
+  return format(value / 1_000_000, 'M');
+}
+
+/**
  * Parse `#/` or `#/s/<slug>/<sessionId>` into a route descriptor.
  * @param {string} hash
  * @returns {{name:'picker'}|{name:'session', slug:string, sessionId:string}}
@@ -404,6 +421,10 @@ export function createOverviewModel() {
     // Installed-skill names from GET /api/skills, loaded once per overview
     // mount; merged into the sidebar as zero-count rows until used.
     availableSkills: [],
+    // Per-session token totals, keyed like sessionModels/lastTool. Only
+    // accumulated from assistant_text events that carry a `usage` block;
+    // sessions with no such events simply never gain an entry.
+    tokens: new Map(),
   };
 }
 
@@ -449,6 +470,14 @@ export function applyOverviewEvent(model, ev) {
       }
     }
 
+    if (ev.event && ev.event.type === 'assistant_text' && ev.event.usage) {
+      const usage = ev.event.usage;
+      const totals = model.tokens.get(key) || { input: 0, output: 0 };
+      totals.input += Number.isFinite(usage.input) ? usage.input : 0;
+      totals.output += Number.isFinite(usage.output) ? usage.output : 0;
+      model.tokens.set(key, totals);
+    }
+
     return { kind: 'update', key };
   }
 
@@ -491,6 +520,28 @@ export function runningAgentCount(model) {
     }
   }
   return count;
+}
+
+/**
+ * Sum input+output token totals across live sessions only (per the latest
+ * snapshot). Dead sessions carry no token data -- the overview only tails
+ * live sessions, so a dead session's per-session model, if any survives in
+ * memory, is stale and must not be counted.
+ * @param {object} model
+ * @returns {{input: number, output: number}}
+ */
+export function totalTokens(model) {
+  const totals = { input: 0, output: 0 };
+  if (!Array.isArray(model.sessions)) return totals;
+  for (const session of model.sessions) {
+    if (!session || session.live !== true) continue;
+    const key = `${session.projectSlug}/${session.sessionId}`;
+    const sessionTotals = model.tokens.get(key);
+    if (!sessionTotals) continue;
+    totals.input += sessionTotals.input;
+    totals.output += sessionTotals.output;
+  }
+  return totals;
 }
 
 /**
@@ -860,6 +911,14 @@ function buildSessionCard(session, model, onSelect, nowMs) {
       countsLine.appendChild(text(`${subagentCount} subagents · ${toolsRunning} tools running`));
       card.appendChild(countsLine);
 
+      const sessionTokens = model.tokens.get(key);
+      const tokenSum = sessionTokens ? sessionTokens.input + sessionTokens.output : 0;
+      if (tokenSum > 0) {
+        const tokensLine = el('div', 'card-tokens');
+        tokensLine.appendChild(text(`${formatTokens(tokenSum)} tokens`));
+        card.appendChild(tokensLine);
+      }
+
       const lastTool = model.lastTool.get(key);
       if (lastTool) {
         const activity = el('div', 'card-activity');
@@ -990,6 +1049,8 @@ export function renderOverview(container, model, onSelect, glowState) {
   topbar.appendChild(heading);
   topbar.appendChild(buildStatTile(liveSessionCount(model), 'live sessions'));
   topbar.appendChild(buildStatTile(runningAgentCount(model), 'subagents running'));
+  const tokens = totalTokens(model);
+  topbar.appendChild(buildStatTile(formatTokens(tokens.input + tokens.output), 'TOKENS (LIVE)'));
   mainCol.appendChild(topbar);
 
   const grid = el('div', 'overview-grid');

@@ -18,6 +18,7 @@ import {
   runningSubagentTree,
   createModel,
   applyEvent,
+  totalTokens,
 } from '../public/app.js';
 
 const SLUG = '-home-user-demo';
@@ -276,6 +277,49 @@ test('overview-ui: skillCountsSorted orders by count desc, then name asc on ties
     ['alpha', 1],
     ['zeta', 1],
   ]);
+});
+
+test('overview-ui: assistant_text usage accumulates per session; sessions without usage contribute 0', () => {
+  const model = createOverviewModel();
+
+  function assistantText(uuid, usage) {
+    const event = { type: 'assistant_text', source: 'main', ts: '2024-01-01T00:00:00.000Z', uuid, text: 'hi' };
+    if (usage !== undefined) event.usage = usage;
+    return event;
+  }
+
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_A, assistantText('u1', { input: 1000, output: 200, cacheRead: 0, cacheCreate: 0 })));
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_A, assistantText('u2', { input: 500, output: 50, cacheRead: 0, cacheCreate: 0 })));
+
+  // No usage on this session at all -- it must simply not appear in model.tokens.
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_B, assistantText('u3', undefined)));
+
+  const keyA = `${SLUG}/${SESSION_A}`;
+  const keyB = `${SLUG}/${SESSION_B}`;
+
+  assert.deepEqual(model.tokens.get(keyA), { input: 1500, output: 250 });
+  assert.equal(model.tokens.has(keyB), false, 'a session with no usage-bearing events must not gain a tokens entry');
+});
+
+test('overview-ui: totalTokens sums live sessions only, excluding dead sessions even with stale token data', () => {
+  const model = createOverviewModel();
+
+  applyOverviewEvent(
+    model,
+    snapshotEvent([
+      { projectSlug: SLUG, sessionId: SESSION_A, title: 'live', cwd: '/x', mtimeMs: 1, sizeBytes: 1, live: true },
+      { projectSlug: SLUG, sessionId: SESSION_B, title: 'dead', cwd: '/y', mtimeMs: 1, sizeBytes: 1, live: false },
+    ])
+  );
+
+  function assistantText(uuid, usage) {
+    return { type: 'assistant_text', source: 'main', ts: '2024-01-01T00:00:00.000Z', uuid, text: 'hi', usage };
+  }
+
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_A, assistantText('u1', { input: 1000, output: 200, cacheRead: 0, cacheCreate: 0 })));
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_B, assistantText('u2', { input: 9000, output: 9000, cacheRead: 0, cacheCreate: 0 })));
+
+  assert.deepEqual(totalTokens(model), { input: 1000, output: 200 }, 'the dead session must be excluded even though it has token data');
 });
 
 test('overview-ui: skillCountsSorted merges availableSkills as zero-count rows, used skills unaffected', () => {
