@@ -21,6 +21,7 @@ import {
   totalTokens,
   needsAttention,
   ATTENTION_AFTER_MS,
+  sessionMatchesFilter,
 } from '../public/app.js';
 
 const SLUG = '-home-user-demo';
@@ -411,4 +412,24 @@ test('overview-ui: needsAttention scans running-item age only, deliberately igno
   // needsAttention takes no opinion on liveness -- it has no `live` field
   // to consult; that gate belongs entirely to the call site.
   assert.equal('live' in stuckModel, false, 'session models must carry no live field');
+});
+
+test('overview-ui: sessionMatchesFilter -- empty filter, title/slug/cwd match case-insensitively, no-match, null title', () => {
+  const session = {
+    projectSlug: SLUG,
+    sessionId: SESSION_A,
+    title: 'Fix the tailer bug',
+    cwd: '/home/user/demo',
+  };
+
+  assert.equal(sessionMatchesFilter(session, ''), true, 'empty filter matches everything');
+  assert.equal(sessionMatchesFilter(session, 'TAILER'), true, 'title match is case-insensitive');
+  assert.equal(sessionMatchesFilter(session, 'home-user-demo'), true, 'slug match');
+  assert.equal(sessionMatchesFilter(session, '/HOME/user/DEMO'), true, 'cwd match is case-insensitive');
+  assert.equal(sessionMatchesFilter(session, 'nonexistent'), false, 'no match returns false');
+
+  const noTitle = { projectSlug: SLUG, sessionId: SESSION_B, title: null, cwd: '/home/user/demo' };
+  assert.equal(sessionMatchesFilter(noTitle, ''), true, 'empty filter still matches with null title');
+  assert.equal(sessionMatchesFilter(noTitle, 'anything'), false, 'null title handled without throwing, no match');
+  assert.equal(sessionMatchesFilter(noTitle, 'demo'), true, 'cwd still matches when title is null');
 });

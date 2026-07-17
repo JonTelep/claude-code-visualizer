@@ -441,7 +441,7 @@ function safeStringifyPretty(value) {
 
 /**
  * Create a fresh overview-dashboard model.
- * @returns {{sessions: Array<object>, sessionModels: Map<string, object>, lastTool: Map<string, object>, skillCounts: Map<string, number>, availableSkills: string[]}}
+ * @returns {{sessions: Array<object>, sessionModels: Map<string, object>, lastTool: Map<string, object>, skillCounts: Map<string, number>, availableSkills: string[], filterText: string}}
  */
 export function createOverviewModel() {
   return {
@@ -456,7 +456,30 @@ export function createOverviewModel() {
     // accumulated from assistant_text events that carry a `usage` block;
     // sessions with no such events simply never gain an entry.
     tokens: new Map(),
+    // Client-side picker filter text (title/slug/cwd substring match, case
+    // insensitive). Never persisted across mounts -- a fresh overview
+    // always starts unfiltered.
+    filterText: '',
   };
+}
+
+/**
+ * Pure predicate: does `session` match `filterText`? Empty filter matches
+ * everything. Otherwise the lowercased filter must be a substring of the
+ * session's title, projectSlug, or cwd (each lowercased; missing
+ * title/cwd treated as ''). Session objects come from the
+ * `sessions_snapshot` wire shape (lib/sessions.js), not a session sub-model.
+ * @param {{title?: string, projectSlug?: string, cwd?: string}} session
+ * @param {string} filterText
+ * @returns {boolean}
+ */
+export function sessionMatchesFilter(session, filterText) {
+  if (!filterText) return true;
+  const query = String(filterText).toLowerCase();
+  const title = String(session?.title ?? '').toLowerCase();
+  const slug = String(session?.projectSlug ?? '').toLowerCase();
+  const cwd = String(session?.cwd ?? '').toLowerCase();
+  return title.includes(query) || slug.includes(query) || cwd.includes(query);
 }
 
 /**
@@ -1077,7 +1100,7 @@ function buildHistoryEntry(session, onSelect, nowMs) {
   return entry;
 }
 
-function buildHistoryPanel(sessions, onSelect, nowMs) {
+function buildHistoryPanel(sessions, onSelect, nowMs, filterActive) {
   const panel = el('div', 'overview-history');
   const heading = el('h2', 'overview-sidebar-heading');
   heading.appendChild(text('History'));
@@ -1085,7 +1108,7 @@ function buildHistoryPanel(sessions, onSelect, nowMs) {
 
   if (sessions.length === 0) {
     const empty = el('p', 'picker-empty');
-    empty.appendChild(text('No history.'));
+    empty.appendChild(text(filterActive ? 'No sessions match.' : 'No history.'));
     panel.appendChild(empty);
     return panel;
   }
@@ -1182,8 +1205,25 @@ function buildNotifyToggle(notify, onChange) {
  *   leak across remounts and could suppress or double-fire notifications;
  *   defaults to a fresh, disabled, memory-only state when omitted (e.g.
  *   direct test calls that don't care about notifications).
+ * @param {() => void} [onFilterInput] called after the filter box's
+ *   `'input'` handler writes `model.filterText`, so the caller (showOverview)
+ *   can mark the overview dirty and let the existing coalesced-render timer
+ *   pick up the change, exactly like the SSE `onmessage` path. Defaults to a
+ *   no-op for direct test/render calls that don't drive the live timer.
  */
-export function renderOverview(container, model, onSelect, glowState, notifyState) {
+export function renderOverview(container, model, onSelect, glowState, notifyState, onFilterInput) {
+  // Full rebuild each call -- capture whether the filter box was focused
+  // beforehand so we can restore it after the DOM is torn down and rebuilt.
+  // The dom-stub has no `document.activeElement`, so this reads `undefined`
+  // there and the whole focus dance silently no-ops.
+  const prevFilterInput =
+    typeof container.querySelector === 'function' ? container.querySelector('.overview-filter') : null;
+  const filterWasFocused =
+    prevFilterInput != null &&
+    typeof document !== 'undefined' &&
+    typeof document.activeElement !== 'undefined' &&
+    document.activeElement === prevFilterInput;
+
   clearChildren(container);
   const nowMs = Date.now();
   const glowOverrides = glowState && glowState.overrides ? glowState.overrides : loadGlowOverrides(glowStorageOf());
@@ -1198,9 +1238,22 @@ export function renderOverview(container, model, onSelect, glowState, notifyStat
   const liveSessions = sessions.filter((s) => s && s.live === true);
   const historySessions = sessions.filter((s) => s && s.live !== true);
 
+  // Client-side filter: title/slug/cwd substring match, case insensitive.
+  // Applied to the live grid and the history panel only -- the stat tiles
+  // above describe reality, not the filtered view, so they stay unfiltered.
+  const filterText = typeof model.filterText === 'string' ? model.filterText : '';
+  const filteredHistorySessions = historySessions.filter((s) => sessionMatchesFilter(s, filterText));
+
   // Far left, edge-docked: everything not live, as a compact date-grouped
   // history list.
-  body.appendChild(buildHistoryPanel(historySessions, onSelect, nowMs));
+  body.appendChild(
+    buildHistoryPanel(
+      filteredHistorySessions,
+      onSelect,
+      nowMs,
+      filterText !== '' && historySessions.length > 0,
+    ),
+  );
 
   // Center column: heading + stat tiles on top, then live-session cards.
   const mainCol = el('div', 'overview-main');
@@ -1213,8 +1266,26 @@ export function renderOverview(container, model, onSelect, glowState, notifyStat
   topbar.appendChild(buildStatTile(runningAgentCount(model), 'subagents running'));
   const tokens = totalTokens(model);
   topbar.appendChild(buildStatTile(formatTokens(tokens.input + tokens.output), 'TOKENS (LIVE)'));
+
+  const markFilterDirty = typeof onFilterInput === 'function' ? onFilterInput : () => {};
+  const filterInput = document.createElement('input');
+  filterInput.type = 'text';
+  filterInput.className = 'overview-filter';
+  filterInput.setAttribute('placeholder', 'filter sessions…');
+  filterInput.value = filterText;
+  filterInput.addEventListener('input', () => {
+    model.filterText = filterInput.value;
+    markFilterDirty();
+  });
+  topbar.appendChild(filterInput);
+  if (filterWasFocused && typeof filterInput.focus === 'function') {
+    filterInput.focus();
+  }
+
   topbar.appendChild(
-    buildNotifyToggle(notify, () => renderOverview(container, model, onSelect, glowState, notify)),
+    buildNotifyToggle(notify, () =>
+      renderOverview(container, model, onSelect, glowState, notify, onFilterInput),
+    ),
   );
   mainCol.appendChild(topbar);
 
@@ -1224,6 +1295,7 @@ export function renderOverview(container, model, onSelect, glowState, notifyStat
     empty.appendChild(text('No live sessions.'));
     grid.appendChild(empty);
   } else {
+    let matched = 0;
     for (const session of liveSessions) {
       const key = `${session.projectSlug}/${session.sessionId}`;
       const sessionModel = model.sessionModels.get(key);
@@ -1235,7 +1307,14 @@ export function renderOverview(container, model, onSelect, glowState, notifyStat
       }
       notify.lastAttention.set(key, attention);
 
+      if (!sessionMatchesFilter(session, filterText)) continue;
+      matched += 1;
       grid.appendChild(buildSessionCard(session, model, onSelect, nowMs, attention));
+    }
+    if (matched === 0) {
+      const empty = el('p', 'picker-empty');
+      empty.appendChild(text('No sessions match.'));
+      grid.appendChild(empty);
     }
   }
   mainCol.appendChild(grid);
@@ -1930,7 +2009,10 @@ export function main() {
       storage: glowStorageOf(),
       lastAttention: new Map(),
     };
-    renderOverview(pickerEl, overviewModel, onSelectSession, glowState, notifyState);
+    const markOverviewDirty = () => {
+      overviewDirty = true;
+    };
+    renderOverview(pickerEl, overviewModel, onSelectSession, glowState, notifyState, markOverviewDirty);
 
     const source = new EventSource('/api/overview');
     overviewStream = source;
@@ -1955,7 +2037,7 @@ export function main() {
       const dirty = overviewDirty || hasLiveRunningTools(overviewModel);
       if (!dirty) return;
       overviewDirty = false;
-      renderOverview(pickerEl, overviewModel, onSelectSession, glowState, notifyState);
+      renderOverview(pickerEl, overviewModel, onSelectSession, glowState, notifyState, markOverviewDirty);
     }, 1000);
   }
 

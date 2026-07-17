@@ -916,3 +916,135 @@ test('ui-dom: opt-in bell toggle persists in localStorage and gates browser noti
     stub.restore();
   }
 });
+
+// Real wall-clock wait for the overview's 1s coalesced-render tick. There
+// are no fake timers in this repo (the dom-stub's setInterval wrapper just
+// counts calls to the REAL setInterval), so the only way to observe the
+// 'input' handler -> dirty-mark -> coalesced-re-render pipeline is to let a
+// real timer fire.
+function waitForCoalescedTick() {
+  return new Promise((resolve) => setTimeout(resolve, 1100));
+}
+
+test('ui-dom: picker filter box narrows the live grid and history panel by title/slug/cwd, unfiltered stat tiles, filter text survives SSE-driven re-renders', async () => {
+  const stub = installDomStub();
+
+  try {
+    setUpDocument(stub);
+    const mod = await import(`../public/app.js?t=${Date.now()}-filter`);
+
+    mod.main();
+    await tick(3);
+
+    const overviewSource = StubEventSource.instances[StubEventSource.instances.length - 1];
+    assert.equal(overviewSource.url, '/api/overview', 'expected the overview stream to be the most recently opened');
+
+    overviewSource.emit({
+      type: 'sessions_snapshot',
+      sessions: [
+        {
+          projectSlug: SLUG,
+          sessionId: 'live-a',
+          title: 'Fix the tailer bug',
+          cwd: '/home/user/demo',
+          mtimeMs: Date.now(),
+          sizeBytes: 512,
+          live: true,
+        },
+        {
+          projectSlug: SLUG,
+          sessionId: 'live-b',
+          title: 'Refactor auth module',
+          cwd: '/home/user/demo2',
+          mtimeMs: Date.now(),
+          sizeBytes: 512,
+          live: true,
+        },
+        {
+          projectSlug: SLUG,
+          sessionId: 'hist-a',
+          title: 'Tailer polling fix',
+          cwd: '/home/user/demo3',
+          mtimeMs: Date.now() - 3600_000,
+          sizeBytes: 256,
+          live: false,
+        },
+        {
+          projectSlug: SLUG,
+          sessionId: 'hist-b',
+          title: 'Update README',
+          cwd: '/home/user/demo4',
+          mtimeMs: Date.now() - 3600_000,
+          sizeBytes: 256,
+          live: false,
+        },
+      ],
+    });
+
+    await waitForCoalescedTick();
+
+    const pickerDiv = stub.document.getElementById('picker');
+
+    let cards = pickerDiv.querySelectorAll('.session-card');
+    assert.equal(cards.length, 2, 'both live sessions should render before any filter is applied');
+    let historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 2, 'both history sessions should render before any filter is applied');
+
+    const statNumbersBefore = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbersBefore[0].textContent, '2', 'live sessions tile should read 2 before filtering');
+
+    const filterInput = pickerDiv.querySelector('.overview-filter');
+    assert.ok(filterInput, 'expected a .overview-filter input in the overview topbar');
+    assert.equal(filterInput.value, '', 'filter box starts empty on a fresh mount');
+
+    // Narrow to "tailer" -- matches one live session (title) and one
+    // history session (title), case-insensitively.
+    filterInput.value = 'TAILER';
+    filterInput.dispatchEvent('input', {});
+    await waitForCoalescedTick();
+
+    cards = pickerDiv.querySelectorAll('.session-card');
+    assert.equal(cards.length, 1, 'only the matching live session should render while filtered');
+    assert.match(cards[0].querySelector('.card-title').textContent, /Fix the tailer bug/);
+
+    historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 1, 'only the matching history session should render while filtered');
+    assert.match(historyEntries[0].textContent, /Tailer polling fix/);
+
+    const statNumbersFiltered = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbersFiltered[0].textContent, '2', 'the live sessions stat tile must stay unfiltered (still 2)');
+
+    // The rebuilt filter input must keep the typed value across the
+    // full-rebuild render.
+    const filterInputAfterFilter = pickerDiv.querySelector('.overview-filter');
+    assert.equal(filterInputAfterFilter.value, 'TAILER', "the input's value must survive renderOverview's full rebuild");
+
+    // A brand-new SSE event (unrelated to the filter) must not clear it.
+    overviewSource.emit({
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: 'live-b',
+      event: { type: 'tool_start', source: 'main', ts: new Date().toISOString(), toolUseId: 'toolu_x', name: 'Bash', input: {} },
+    });
+    await waitForCoalescedTick();
+
+    const filterInputAfterEvent = pickerDiv.querySelector('.overview-filter');
+    assert.equal(filterInputAfterEvent.value, 'TAILER', 'filter text must not be lost by a re-render triggered by a new SSE event');
+    assert.equal(pickerDiv.querySelectorAll('.session-card').length, 1, 'filtering must still apply after the SSE-driven re-render');
+
+    // Clear the filter -- everything reappears.
+    filterInputAfterEvent.value = '';
+    filterInputAfterEvent.dispatchEvent('input', {});
+    await waitForCoalescedTick();
+
+    cards = pickerDiv.querySelectorAll('.session-card');
+    assert.equal(cards.length, 2, 'clearing the filter must bring back both live sessions');
+    historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 2, 'clearing the filter must bring back both history sessions');
+
+    const statNumbersAfterClear = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbersAfterClear[0].textContent, '2', 'stat tiles remain unaffected by clearing the filter too');
+  } finally {
+    stub.restore();
+  }
+});

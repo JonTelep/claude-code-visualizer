@@ -72,6 +72,27 @@ a {
   align-self: center;
 }
 
+.overview-filter {
+  align-self: center;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 14px;
+  padding: 8px 12px;
+  min-width: 200px;
+  margin-left: auto;
+}
+
+.overview-filter:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.overview-filter::placeholder {
+  color: var(--text-dim);
+}
+
 .notify-toggle {
   align-self: center;
   background: var(--panel);
@@ -82,7 +103,6 @@ a {
   font-size: 18px;
   line-height: 1;
   padding: 8px 12px;
-  margin-left: auto;
 }
 
 .notify-toggle:hover,

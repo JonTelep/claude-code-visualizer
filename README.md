@@ -92,7 +92,7 @@ and `make stop` (safely stops the recorded server, verifying its identity first)
 ## Test it
 
 ```sh
-make test           # full suite: 117 tests, must exit cleanly
+make test           # full suite: 119 tests, must exit cleanly
 make check          # syntax-gate public/app.js only
 ```
 
