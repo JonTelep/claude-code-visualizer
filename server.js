@@ -263,13 +263,15 @@ function requestListener(projectsDir, skillsDir, getActiveStreams, incStreams, d
 
 /**
  * Start the visualizer server.
- * @param {{port?: number, projectsDir?: string, skillsDir?: string}} opts
+ * @param {{port?: number, projectsDir?: string, skillsDir?: string, idleExitMs?: number, onIdleExit?: (() => void)|null}} opts
  * @returns {Promise<{server: import('node:http').Server, port: number, activeStreams: () => number}>}
  */
 export function startServer({
   port = Number(process.env.PORT ?? 3000),
   projectsDir = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects'),
   skillsDir = process.env.CLAUDE_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills'),
+  idleExitMs = 0,
+  onIdleExit = null,
 } = {}) {
   return new Promise((resolve, reject) => {
     let activeStreamCount = 0;
@@ -294,6 +296,49 @@ export function startServer({
       }
     });
 
+    let idleTimer = null;
+    if (idleExitMs > 0) {
+      let idleSinceMs = null;
+      const checkMs = Math.max(250, Math.min(60_000, Math.floor(idleExitMs / 4)));
+
+      idleTimer = setInterval(async () => {
+        try {
+          if (activeStreamCount !== 0) {
+            idleSinceMs = null;
+            return;
+          }
+          const sessions = await listSessions(projectsDir);
+          // Re-check the live counter synchronously right after the async
+          // scan resolves: a client may have connected while we awaited.
+          if (activeStreamCount !== 0) {
+            idleSinceMs = null;
+            return;
+          }
+          const anyLive = sessions.some((s) => s.live === true);
+          if (anyLive) {
+            idleSinceMs = null;
+            return;
+          }
+          if (idleSinceMs === null) {
+            idleSinceMs = Date.now();
+            return;
+          }
+          if (Date.now() - idleSinceMs >= idleExitMs) {
+            clearInterval(idleTimer);
+            server.close();
+            if (typeof onIdleExit === 'function') onIdleExit();
+          }
+        } catch {
+          // A failed check counts as non-idle: never reap on an error.
+          idleSinceMs = null;
+        }
+      }, checkMs);
+    }
+
+    server.on('close', () => {
+      if (idleTimer) clearInterval(idleTimer);
+    });
+
     server.listen(port, '127.0.0.1', () => {
       const actualPort = server.address().port;
       resolve({ server, port: actualPort, activeStreams: () => activeStreamCount });
@@ -301,20 +346,23 @@ export function startServer({
   });
 }
 
+function cleanupStateAndExit() {
+  try {
+    unlinkSync(stateFilePath());
+  } catch {
+    // best-effort: nothing to clean up, or already gone.
+  }
+  process.exit(0);
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  startServer({}).then(({ port }) => {
+  startServer({
+    idleExitMs: Number(process.env.VISUALIZER_IDLE_MS ?? 30 * 60_000),
+    onIdleExit: cleanupStateAndExit,
+  }).then(({ port }) => {
     writeState({ port, pid: process.pid });
     console.log(`listening on http://localhost:${port}`);
   });
-
-  function cleanupStateAndExit() {
-    try {
-      unlinkSync(stateFilePath());
-    } catch {
-      // best-effort: nothing to clean up, or already gone.
-    }
-    process.exit(0);
-  }
 
   process.on('SIGINT', cleanupStateAndExit);
   process.on('SIGTERM', cleanupStateAndExit);

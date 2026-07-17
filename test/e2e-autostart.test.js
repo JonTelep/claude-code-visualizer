@@ -16,7 +16,7 @@ import http from 'node:http';
 import os from 'node:os';
 import fs from 'node:fs';
 import { mkdtemp, rm, cp, readFile } from 'node:fs/promises';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { startServer } from '../server.js';
@@ -28,6 +28,7 @@ const FIXTURE_PROJECTS_DIR = path.join(__dirname, 'fixtures', 'sample-project');
 const REPO_ROOT = path.join(__dirname, '..');
 const ENSURE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'ensure-server.js');
 const SERVER_CTL_SCRIPT = path.join(REPO_ROOT, 'scripts', 'server-ctl.js');
+const SERVER_SCRIPT = path.join(REPO_ROOT, 'server.js');
 
 function get(port, requestPath) {
   return new Promise((resolve, reject) => {
@@ -143,6 +144,20 @@ async function killAndWait(pid, signal = 'SIGTERM') {
 
 function runEnsure(env) {
   return execFileAsync(process.execPath, [ENSURE_SCRIPT], { env, cwd: os.tmpdir() });
+}
+
+/**
+ * Poll until the state file exists and parses — i.e. the spawned server has
+ * bootstrapped and written it.
+ */
+async function waitForStateFile(stateFile, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = await readStateFile(stateFile);
+    if (state) return state;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`state file ${stateFile} did not appear within ${timeoutMs}ms`);
 }
 
 /**
@@ -473,6 +488,113 @@ test('e2e: server-ctl stop never signals a foreign process squatting the recorde
     assert.equal(JSON.parse(res.body).app, 'some-other-app');
   } finally {
     if (stubServer) await new Promise((resolve) => stubServer.close(resolve));
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Idle reaper coverage (server.js: idleExitMs / onIdleExit)
+// ---------------------------------------------------------------------------
+
+test(
+  'e2e: an idle server reaps itself — exits on its own and removes its state file',
+  // FLAGSHIP TEST — must stay green forever (joins the flagship list in
+  // README.md's "Test it" section). Proves the core thesis of Phase 4
+  // Prompt 2: a server with zero live sessions and zero connected SSE
+  // clients shuts itself down after the idle window, cleaning up its state
+  // file, with no signal sent from outside.
+  async () => {
+    const ctx = await makeHermeticEnv();
+    // Override with an empty projects dir: no sessions at all, hence never
+    // live. makeHermeticEnv's projectsDir is a copy of the fixture project,
+    // which is fresh-mtime live:true for 30s — wrong for this test.
+    const emptyProjectsDir = await mkdtemp(path.join(os.tmpdir(), 'visualize-claude-code-idle-empty-'));
+    let child;
+    try {
+      child = spawn(process.execPath, [SERVER_SCRIPT], {
+        env: { ...ctx.env, CLAUDE_PROJECTS_DIR: emptyProjectsDir, VISUALIZER_IDLE_MS: '1500' },
+        stdio: 'ignore',
+      });
+
+      await waitForStateFile(ctx.stateFile);
+
+      await waitForProcessExit(child.pid, 8000);
+      child = null;
+
+      assert.ok(!fs.existsSync(ctx.stateFile), 'state file removed after self-reap');
+    } finally {
+      if (child) child.kill('SIGKILL');
+      await rm(emptyProjectsDir, { recursive: true, force: true });
+      await cleanupHermeticEnv(ctx);
+    }
+  }
+);
+
+test('e2e: a connected client prevents reaping; the idle clock starts once it disconnects', async () => {
+  const ctx = await makeHermeticEnv();
+  // No sessions at all — an empty projects dir, so listSessions never reports live.
+  const emptyProjectsDir = await mkdtemp(path.join(os.tmpdir(), 'visualize-claude-code-idle-empty-'));
+  let child;
+  let clientReq;
+  try {
+    child = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...ctx.env,
+        CLAUDE_PROJECTS_DIR: emptyProjectsDir,
+        VISUALIZER_IDLE_MS: '1500',
+      },
+      stdio: 'ignore',
+    });
+
+    const bootState = await waitForStateFile(ctx.stateFile);
+
+    clientReq = http.get({ host: '127.0.0.1', port: bootState.port, path: '/api/overview' });
+    // Drain the response so the socket doesn't back up; we only care about
+    // keeping the connection open.
+    await new Promise((resolve) => clientReq.on('response', (res) => { res.on('data', () => {}); resolve(); }));
+
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+
+    assert.doesNotThrow(() => process.kill(child.pid, 0), 'server still alive with a connected SSE client');
+
+    clientReq.destroy();
+
+    await waitForProcessExit(child.pid, 8000);
+    child = null;
+  } finally {
+    if (clientReq) clientReq.destroy();
+    if (child) child.kill('SIGKILL');
+    await rm(emptyProjectsDir, { recursive: true, force: true });
+    await cleanupHermeticEnv(ctx);
+  }
+});
+
+test('e2e: a live session prevents reaping', async () => {
+  // ctx.projectsDir already holds a fresh copy of the fixture project (see
+  // makeHermeticEnv) — copying resets mtimes to now, so it reads live:true
+  // for the next 30s (the established gotcha).
+  const ctx = await makeHermeticEnv();
+  let child;
+  try {
+    child = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: { ...ctx.env, VISUALIZER_IDLE_MS: '1500' },
+      stdio: 'ignore',
+    });
+
+    await waitForStateFile(ctx.stateFile);
+
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+
+    assert.doesNotThrow(() => process.kill(child.pid, 0), 'server still alive — a live session blocks reaping');
+
+    // Can't wait out the 30s live window here; the positive reap path is
+    // already proven by the flagship test above. This test only proves
+    // live-blocks-reap, so we stop it explicitly.
+    child.kill('SIGTERM');
+    await waitForProcessExit(child.pid, 8000);
+    child = null;
+  } finally {
+    if (child) child.kill('SIGKILL');
     await cleanupHermeticEnv(ctx);
   }
 });
