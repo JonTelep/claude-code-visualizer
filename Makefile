@@ -29,7 +29,7 @@ install-autostart:
 uninstall-autostart:
 	node scripts/install-autostart.js --uninstall
 
-## test: run the full test suite (122 tests; must exit cleanly, no leaked handles)
+## test: run the full test suite (128 tests; must exit cleanly, no leaked handles)
 test:
 	timeout 60 node --test
 

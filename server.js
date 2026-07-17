@@ -112,6 +112,30 @@ async function handleSkills(req, res, skillsDir) {
   sendJson(res, 200, await listSkills(skillsDir));
 }
 
+/**
+ * Decode a `Last-Event-ID` header value into a tailer `initialOffsets`
+ * object, or null if it is missing/malformed in any way. Never throws: an
+ * unparseable resume token just means a full replay from 0, not an error.
+ * @param {string|string[]|undefined} headerValue
+ * @returns {{main: number, agents: Object<string, number>}|null}
+ */
+function parseResumeToken(headerValue) {
+  if (typeof headerValue !== 'string' || headerValue.length === 0) return null;
+  try {
+    const decoded = Buffer.from(headerValue, 'base64url').toString('utf8');
+    const parsed = JSON.parse(decoded);
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    if (typeof parsed.main !== 'number' || !Number.isFinite(parsed.main)) return null;
+    if (typeof parsed.agents !== 'object' || parsed.agents === null || Array.isArray(parsed.agents)) return null;
+    for (const value of Object.values(parsed.agents)) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    }
+    return { main: parsed.main, agents: parsed.agents };
+  } catch {
+    return null;
+  }
+}
+
 function handleStream(req, res, projectsDir, url, onStreamOpen, onStreamClose) {
   const slug = url.searchParams.get('slug');
   const sessionId = url.searchParams.get('session');
@@ -120,6 +144,8 @@ function handleStream(req, res, projectsDir, url, onStreamOpen, onStreamClose) {
     sendJson(res, 404, { error: 'invalid session reference' });
     return;
   }
+
+  const initialOffsets = parseResumeToken(req.headers['last-event-id']);
 
   const mainFilePath = path.join(projectsDir, slug, `${sessionId}.jsonl`);
 
@@ -166,8 +192,10 @@ function handleStream(req, res, projectsDir, url, onStreamOpen, onStreamClose) {
       projectsDir,
       slug,
       sessionId,
-      onEvent(event) {
-        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      initialOffsets,
+      onEvent(event, offsets) {
+        const id = Buffer.from(JSON.stringify(offsets)).toString('base64url');
+        res.write(`id: ${id}\ndata: ${JSON.stringify(event)}\n\n`);
       },
     });
 
