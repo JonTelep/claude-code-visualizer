@@ -780,6 +780,11 @@ a {
   z-index: 20;
 }
 
+/* Author display rules beat the UA's [hidden] { display: none } — restore it. */
+.detail-pane[hidden] {
+  display: none;
+}
+
 .detail-pane-header {
   display: flex;
   align-items: flex-start;
