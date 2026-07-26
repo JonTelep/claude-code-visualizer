@@ -16,7 +16,7 @@
   (docs/prompts/FABLE-PROMPTS-1.md:368-370). Exit 124 means leaked handles — a hard
   failure, not an inconclusive result.
 - Run the app: `node server.js` (package.json:6) — listens on
-  `127.0.0.1:${PORT ?? 3000}` (server.js:211, server.js:229), reading
+  `127.0.0.1:${PORT ?? 3005}` (server.js:211, server.js:229), reading
   `CLAUDE_PROJECTS_DIR || ~/.claude/projects` (server.js:212).
 - Syntax gate for the frontend: `node --check public/app.js`, spawned inside the
   suite (test/static.test.js:76).

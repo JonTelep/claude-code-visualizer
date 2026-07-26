@@ -37,19 +37,19 @@ Code itself.
 ## Run it
 
 ```sh
-make start          # serves http://localhost:3000
+make start          # serves http://localhost:3005
 # or
 node server.js
 ```
 
-Then open **http://localhost:3000**. Start (or continue) a Claude Code session in any
+Then open **http://localhost:3005**. Start (or continue) a Claude Code session in any
 terminal and watch its card go `LIVE` — click it for the flow board.
 
 Configuration is via environment variables only:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PORT` | `3000` | HTTP port (`make start PORT=4000`) |
+| `PORT` | `3005` | HTTP port (`make start PORT=4000`) |
 | `CLAUDE_PROJECTS_DIR` | `~/.claude/projects` | Where to read transcripts from |
 | `VISUALIZER_STATE_FILE` | `~/.claude/visualize-claude-code.state.json` | Where `ensure-server`/autostart record the running server's port and pid |
 | `VISUALIZER_IDLE_MS` | `1800000` (30 min) | How long a `node server.js` process may sit idle (no live sessions, no connected clients) before it shuts itself down; `0` disables the idle reaper |

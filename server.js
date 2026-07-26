@@ -313,7 +313,7 @@ function requestListener(projectsDir, skillsDir, getActiveStreams, incStreams, d
  * @returns {Promise<{server: import('node:http').Server, port: number, activeStreams: () => number}>}
  */
 export function startServer({
-  port = Number(process.env.PORT ?? 3000),
+  port = Number(process.env.PORT ?? 3005),
   projectsDir = process.env.CLAUDE_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects'),
   skillsDir = process.env.CLAUDE_SKILLS_DIR || path.join(os.homedir(), '.claude', 'skills'),
   idleExitMs = 0,
