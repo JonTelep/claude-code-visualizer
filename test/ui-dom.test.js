@@ -5,7 +5,7 @@ import path from 'node:path';
 import { readFileSync } from 'node:fs';
 
 import { parseLine, SessionGraph } from '../lib/parser.js';
-import { installDomStub, StubEventSource } from './dom-stub.js';
+import { installDomStub, StubEventSource, StubNotification } from './dom-stub.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_PROJECTS_DIR = path.join(__dirname, 'fixtures', 'sample-project');
@@ -651,9 +651,10 @@ test('ui-dom: renderOverview shows one live card, dead sessions as date-grouped 
     assert.equal(liveBadges.length, 1, 'expected exactly one live badge');
 
     const statNumbers = pickerDiv.querySelectorAll('.stat-tile-number');
-    assert.equal(statNumbers.length, 2);
+    assert.equal(statNumbers.length, 3);
     assert.equal(statNumbers[0].textContent, '1', 'live sessions tile should read 1');
     assert.equal(statNumbers[1].textContent, '1', 'subagents running tile should read 1');
+    assert.equal(statNumbers[2].textContent, '0', 'no usage-bearing events were emitted, so the tokens tile reads 0');
 
     const skillRows = pickerDiv.querySelectorAll('.skill-row');
     assert.equal(skillRows.length, 2, 'used skill plus installed-but-unused skill');
@@ -674,6 +675,375 @@ test('ui-dom: renderOverview shows one live card, dead sessions as date-grouped 
 
     historyEntries[0].dispatchEvent('click', {});
     assert.deepEqual(selected, { slug: SLUG, sessionId: DEAD_ID }, 'clicking a history entry must select its slug + sessionId');
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: renderOverview shows a TOKENS (LIVE) stat tile and a per-card token figure once usage-bearing events land', async () => {
+  const stub = installDomStub();
+
+  try {
+    const pickerDiv = stub.document.createElement('div');
+    pickerDiv.id = 'picker';
+
+    const mod = await import(`../public/app.js?t=${Date.now()}-overview-tokens`);
+
+    const model = mod.createOverviewModel();
+    mod.applyOverviewEvent(model, {
+      type: 'sessions_snapshot',
+      sessions: [
+        {
+          projectSlug: SLUG,
+          sessionId: SESSION_ID,
+          title: 'Live session',
+          cwd: '/home/user/demo',
+          mtimeMs: Date.now(),
+          sizeBytes: 512,
+          live: true,
+        },
+      ],
+    });
+
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: SESSION_ID,
+      event: {
+        type: 'assistant_text',
+        source: 'main',
+        ts: '2024-01-01T00:00:00.000Z',
+        uuid: 'u1',
+        text: 'hi',
+        usage: { input: 12000, output: 345, cacheRead: 0, cacheCreate: 0 },
+      },
+    });
+
+    mod.renderOverview(pickerDiv, model, () => {});
+
+    const statTiles = pickerDiv.querySelectorAll('.stat-tile');
+    assert.equal(statTiles.length, 3, 'expected three stat tiles including tokens');
+
+    const statLabels = pickerDiv.querySelectorAll('.stat-tile-label');
+    assert.equal(statLabels[2].textContent, 'TOKENS (LIVE)');
+
+    const statNumbers = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbers[2].textContent, '12.3k', 'formatTokens(12000+345=12345) -> "12.3k"');
+
+    const card = pickerDiv.querySelector('.session-card');
+    assert.ok(card, 'the live session must render a card');
+    const tokensLine = card.querySelector('.card-tokens');
+    assert.ok(tokensLine, 'the card must show a per-session token figure');
+    assert.match(tokensLine.textContent, /12\.3k/);
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: formatTokens covers the compact-notation boundaries', async () => {
+  const mod = await import(`../public/app.js?t=${Date.now()}-format-tokens`);
+
+  assert.equal(mod.formatTokens(0), '0');
+  assert.equal(mod.formatTokens(999), '999');
+  assert.equal(mod.formatTokens(1000), '1k');
+  assert.equal(mod.formatTokens(12345), '12.3k');
+  assert.equal(mod.formatTokens(1_000_000), '1M');
+  assert.equal(mod.formatTokens(4_200_000), '4.2M');
+});
+
+test('ui-dom: needs-attention badge only appears for live sessions with a stuck running tool, and clears on tool_end', async () => {
+  const stub = installDomStub();
+
+  try {
+    const pickerDiv = stub.document.createElement('div');
+    pickerDiv.id = 'picker';
+
+    const mod = await import(`../public/app.js?t=${Date.now()}-attention-badge`);
+
+    const LIVE_ID = SESSION_ID;
+    const DEAD_ID = 'bbbb1111-2222-3333-4444-555566667777';
+    const stuckTs = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+
+    const model = mod.createOverviewModel();
+    mod.applyOverviewEvent(model, {
+      type: 'sessions_snapshot',
+      sessions: [
+        { projectSlug: SLUG, sessionId: LIVE_ID, title: 'Live session', cwd: '/home/user/demo', mtimeMs: Date.now(), sizeBytes: 1, live: true },
+        { projectSlug: SLUG, sessionId: DEAD_ID, title: 'Dead session', cwd: '/home/user/demo2', mtimeMs: Date.now() - 3600_000, sizeBytes: 1, live: false },
+      ],
+    });
+
+    // Both the live and the dead session get a running tool stuck 3 minutes
+    // in the past -- only the live one may ever render a badge.
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: { type: 'tool_start', source: 'main', ts: stuckTs, toolUseId: 'toolu_stuck_live', name: 'Bash', input: {} },
+    });
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: DEAD_ID,
+      event: { type: 'tool_start', source: 'main', ts: stuckTs, toolUseId: 'toolu_stuck_dead', name: 'Bash', input: {} },
+    });
+
+    mod.renderOverview(pickerDiv, model, () => {});
+
+    const badges = pickerDiv.querySelectorAll('.attention-badge');
+    assert.equal(badges.length, 1, 'only the live session with a stuck tool may show the badge');
+    assert.equal(badges[0].textContent, 'NEEDS INPUT');
+
+    const liveCard = pickerDiv.querySelector('.session-card');
+    assert.ok(liveCard.className.includes('needs-attention'), 'the live card must carry the needs-attention class');
+
+    const historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 1, 'the dead session still renders only as a plain history entry');
+    assert.equal(
+      historyEntries[0].querySelectorAll('.attention-badge').length,
+      0,
+      'a dead session with an old running item in its model must never render a badge -- liveness is gated at the call site'
+    );
+
+    // End the stuck tool on the live session -- the badge must clear on the next render.
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: LIVE_ID,
+      event: { type: 'tool_end', source: 'main', ts: new Date().toISOString(), toolUseId: 'toolu_stuck_live', isError: false, result: 'done' },
+    });
+    mod.renderOverview(pickerDiv, model, () => {});
+
+    assert.equal(pickerDiv.querySelectorAll('.attention-badge').length, 0, 'the badge must clear once the stuck tool ends');
+    assert.ok(!pickerDiv.querySelector('.session-card').className.includes('needs-attention'));
+  } finally {
+    stub.restore();
+  }
+});
+
+test('ui-dom: opt-in bell toggle persists in localStorage and gates browser notifications to exactly one per attention transition', async () => {
+  const stub = installDomStub();
+
+  try {
+    const pickerDiv = stub.document.createElement('div');
+    pickerDiv.id = 'picker';
+
+    const mod = await import(`../public/app.js?t=${Date.now()}-notify-flow`);
+
+    const model = mod.createOverviewModel();
+    mod.applyOverviewEvent(model, {
+      type: 'sessions_snapshot',
+      sessions: [
+        { projectSlug: SLUG, sessionId: SESSION_ID, title: 'Live session', cwd: '/home/user/demo', mtimeMs: Date.now(), sizeBytes: 1, live: true },
+      ],
+    });
+
+    // A fresh (not yet stuck) running tool.
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: SESSION_ID,
+      event: { type: 'tool_start', source: 'main', ts: new Date().toISOString(), toolUseId: 'toolu_a', name: 'Bash', input: {} },
+    });
+
+    const glowState = { overrides: {}, storage: stub.localStorage };
+    const notifyState = { enabled: false, storage: stub.localStorage, lastAttention: new Map() };
+
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+    assert.equal(StubNotification.instances.length, 0, 'no attention transition has happened yet');
+
+    // Age the running tool past the threshold, as if the clock had moved on
+    // with no new events -- while notifications are still opt-out (disabled).
+    const key = `${SLUG}/${SESSION_ID}`;
+    const runningItemA = model.sessionModels.get(key).agents.get('main').items.find((i) => i.toolUseId === 'toolu_a');
+    runningItemA.ts = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+    assert.equal(StubNotification.instances.length, 0, 'with vcc.notify unset, an attention transition fires zero notifications');
+
+    // Toggle the bell on -- the stub grants permission -- and persist the opt-in.
+    const bell = pickerDiv.querySelector('.notify-toggle');
+    assert.ok(bell, 'expected a bell toggle button in the overview topbar');
+    bell.dispatchEvent('click', {});
+    await tick(5);
+
+    assert.equal(notifyState.enabled, true, 'granted permission must enable notifications');
+    assert.equal(stub.localStorage.getItem('vcc.notify'), '1', 'enabling must persist vcc.notify=1');
+    assert.equal(StubNotification.instances.length, 0, 'toggling on alone (attention already true) must not itself fire a notification');
+
+    // Clear the stuck tool, then get a fresh one stuck -- this is a genuine
+    // false->true transition with notifications now enabled.
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: SESSION_ID,
+      event: { type: 'tool_end', source: 'main', ts: new Date().toISOString(), toolUseId: 'toolu_a', isError: false, result: 'done' },
+    });
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+    assert.equal(StubNotification.instances.length, 0, 'clearing attention must not itself fire a notification');
+
+    mod.applyOverviewEvent(model, {
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: SESSION_ID,
+      event: {
+        type: 'tool_start',
+        source: 'main',
+        ts: new Date(Date.now() - 3 * 60 * 1000).toISOString(),
+        toolUseId: 'toolu_b',
+        name: 'Bash',
+        input: {},
+      },
+    });
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+
+    assert.equal(StubNotification.instances.length, 1, 'the false->true transition must fire exactly one notification');
+    assert.equal(StubNotification.instances[0].title, 'Claude Code needs input');
+    assert.match(StubNotification.instances[0].options.body, /Live session/);
+
+    // A second render with the same still-stuck tool must dedupe.
+    mod.renderOverview(pickerDiv, model, () => {}, glowState, notifyState);
+    assert.equal(StubNotification.instances.length, 1, 'a second render with the same stuck tool must not fire again');
+
+    // Toggle the bell off -- the key must be removed, no permission dance needed.
+    const bellOff = pickerDiv.querySelector('.notify-toggle');
+    bellOff.dispatchEvent('click', {});
+    await tick(2);
+
+    assert.equal(notifyState.enabled, false, 'toggling off must disable notifications immediately');
+    assert.equal(stub.localStorage.getItem('vcc.notify'), null, 'disabling must remove the vcc.notify key');
+  } finally {
+    stub.restore();
+  }
+});
+
+// Real wall-clock wait for the overview's 1s coalesced-render tick. There
+// are no fake timers in this repo (the dom-stub's setInterval wrapper just
+// counts calls to the REAL setInterval), so the only way to observe the
+// 'input' handler -> dirty-mark -> coalesced-re-render pipeline is to let a
+// real timer fire.
+function waitForCoalescedTick() {
+  return new Promise((resolve) => setTimeout(resolve, 1100));
+}
+
+test('ui-dom: picker filter box narrows the live grid and history panel by title/slug/cwd, unfiltered stat tiles, filter text survives SSE-driven re-renders', async () => {
+  const stub = installDomStub();
+
+  try {
+    setUpDocument(stub);
+    const mod = await import(`../public/app.js?t=${Date.now()}-filter`);
+
+    mod.main();
+    await tick(3);
+
+    const overviewSource = StubEventSource.instances[StubEventSource.instances.length - 1];
+    assert.equal(overviewSource.url, '/api/overview', 'expected the overview stream to be the most recently opened');
+
+    overviewSource.emit({
+      type: 'sessions_snapshot',
+      sessions: [
+        {
+          projectSlug: SLUG,
+          sessionId: 'live-a',
+          title: 'Fix the tailer bug',
+          cwd: '/home/user/demo',
+          mtimeMs: Date.now(),
+          sizeBytes: 512,
+          live: true,
+        },
+        {
+          projectSlug: SLUG,
+          sessionId: 'live-b',
+          title: 'Refactor auth module',
+          cwd: '/home/user/demo2',
+          mtimeMs: Date.now(),
+          sizeBytes: 512,
+          live: true,
+        },
+        {
+          projectSlug: SLUG,
+          sessionId: 'hist-a',
+          title: 'Tailer polling fix',
+          cwd: '/home/user/demo3',
+          mtimeMs: Date.now() - 3600_000,
+          sizeBytes: 256,
+          live: false,
+        },
+        {
+          projectSlug: SLUG,
+          sessionId: 'hist-b',
+          title: 'Update README',
+          cwd: '/home/user/demo4',
+          mtimeMs: Date.now() - 3600_000,
+          sizeBytes: 256,
+          live: false,
+        },
+      ],
+    });
+
+    await waitForCoalescedTick();
+
+    const pickerDiv = stub.document.getElementById('picker');
+
+    let cards = pickerDiv.querySelectorAll('.session-card');
+    assert.equal(cards.length, 2, 'both live sessions should render before any filter is applied');
+    let historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 2, 'both history sessions should render before any filter is applied');
+
+    const statNumbersBefore = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbersBefore[0].textContent, '2', 'live sessions tile should read 2 before filtering');
+
+    const filterInput = pickerDiv.querySelector('.overview-filter');
+    assert.ok(filterInput, 'expected a .overview-filter input in the overview topbar');
+    assert.equal(filterInput.value, '', 'filter box starts empty on a fresh mount');
+
+    // Narrow to "tailer" -- matches one live session (title) and one
+    // history session (title), case-insensitively.
+    filterInput.value = 'TAILER';
+    filterInput.dispatchEvent('input', {});
+    await waitForCoalescedTick();
+
+    cards = pickerDiv.querySelectorAll('.session-card');
+    assert.equal(cards.length, 1, 'only the matching live session should render while filtered');
+    assert.match(cards[0].querySelector('.card-title').textContent, /Fix the tailer bug/);
+
+    historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 1, 'only the matching history session should render while filtered');
+    assert.match(historyEntries[0].textContent, /Tailer polling fix/);
+
+    const statNumbersFiltered = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbersFiltered[0].textContent, '2', 'the live sessions stat tile must stay unfiltered (still 2)');
+
+    // The rebuilt filter input must keep the typed value across the
+    // full-rebuild render.
+    const filterInputAfterFilter = pickerDiv.querySelector('.overview-filter');
+    assert.equal(filterInputAfterFilter.value, 'TAILER', "the input's value must survive renderOverview's full rebuild");
+
+    // A brand-new SSE event (unrelated to the filter) must not clear it.
+    overviewSource.emit({
+      type: 'session_event',
+      slug: SLUG,
+      sessionId: 'live-b',
+      event: { type: 'tool_start', source: 'main', ts: new Date().toISOString(), toolUseId: 'toolu_x', name: 'Bash', input: {} },
+    });
+    await waitForCoalescedTick();
+
+    const filterInputAfterEvent = pickerDiv.querySelector('.overview-filter');
+    assert.equal(filterInputAfterEvent.value, 'TAILER', 'filter text must not be lost by a re-render triggered by a new SSE event');
+    assert.equal(pickerDiv.querySelectorAll('.session-card').length, 1, 'filtering must still apply after the SSE-driven re-render');
+
+    // Clear the filter -- everything reappears.
+    filterInputAfterEvent.value = '';
+    filterInputAfterEvent.dispatchEvent('input', {});
+    await waitForCoalescedTick();
+
+    cards = pickerDiv.querySelectorAll('.session-card');
+    assert.equal(cards.length, 2, 'clearing the filter must bring back both live sessions');
+    historyEntries = pickerDiv.querySelectorAll('.history-entry');
+    assert.equal(historyEntries.length, 2, 'clearing the filter must bring back both history sessions');
+
+    const statNumbersAfterClear = pickerDiv.querySelectorAll('.stat-tile-number');
+    assert.equal(statNumbersAfterClear[0].textContent, '2', 'stat tiles remain unaffected by clearing the filter too');
   } finally {
     stub.restore();
   }

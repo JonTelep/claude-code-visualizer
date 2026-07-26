@@ -255,3 +255,114 @@ test('snapshot().events length equals the total number of events returned across
   assert.equal(snap.sessionId, 'aaaa1111-2222-3333-4444-555566667777');
   assert.equal(snap.title, 'Fix the flaky login test');
 });
+
+test('assistant_text carries normalized usage when message.usage is present (u-0002)', () => {
+  const graph = new SessionGraph('aaaa1111-2222-3333-4444-555566667777');
+  const lines = readLines(MAIN_FILE).filter((l) => l.trim() !== '');
+
+  const events = [];
+  for (const rawLine of lines) {
+    const entry = parseLine(rawLine);
+    if (entry === null) continue;
+    events.push(...graph.applyEntry({ kind: 'main' }, entry));
+  }
+
+  const assistantText = events.find((e) => e.type === 'assistant_text');
+  assert.ok(assistantText, 'the main fixture must yield one assistant_text event');
+  assert.deepEqual(assistantText.usage, {
+    input: 1000,
+    output: 200,
+    cacheRead: 300,
+    cacheCreate: 40,
+  });
+});
+
+test('the tool_use-only assistant line (u-0005) emits no assistant_text even though it carries usage -- documented undercount', () => {
+  const graph = new SessionGraph('aaaa1111-2222-3333-4444-555566667777');
+  const lines = readLines(MAIN_FILE).filter((l) => l.trim() !== '');
+
+  const events = [];
+  for (const rawLine of lines) {
+    const entry = parseLine(rawLine);
+    if (entry === null) continue;
+    events.push(...graph.applyEntry({ kind: 'main' }, entry));
+  }
+
+  const assistantTexts = events.filter((e) => e.type === 'assistant_text');
+  assert.equal(assistantTexts.length, 1, 'only u-0002 emits assistant_text; u-0005 usage (3000/450) is unobservable');
+
+  const agentSpawnTrigger = events.find((e) => e.type === 'tool_start' && e.toolUseId === 'toolu_fixture_agent_1');
+  assert.ok(agentSpawnTrigger, 'u-0005 still emits its tool_start for the Agent spawn');
+});
+
+test('assistant_text has no usage own-property when message.usage is absent (subagent fixture)', () => {
+  const graph = new SessionGraph('aaaa1111-2222-3333-4444-555566667777');
+  const lines = readLines(AGENT_FILE).filter((l) => l.trim() !== '');
+
+  const events = [];
+  for (const rawLine of lines) {
+    const entry = parseLine(rawLine);
+    assert.ok(entry !== null);
+    events.push(...graph.applyEntry({ kind: 'agent', agentId: 'deadbeef01' }, entry));
+  }
+
+  const assistantText = events.find((e) => e.type === 'assistant_text');
+  assert.ok(assistantText);
+  assert.deepEqual(assistantText.usage, {
+    input: 500,
+    output: 50,
+    cacheRead: 0,
+    cacheCreate: 0,
+  });
+});
+
+test('assistant_text has no usage own-property at all when message.usage is absent', () => {
+  const graph = new SessionGraph('s');
+  const entry = {
+    parentUuid: null,
+    isSidechain: false,
+    type: 'assistant',
+    message: {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'no usage here' }],
+    },
+    uuid: 'u-nousage',
+    timestamp: '2026-07-01T10:00:00.000Z',
+    sessionId: 's',
+    cwd: '/home/user/demo',
+    version: '2.1.180',
+  };
+
+  const events = graph.applyEntry({ kind: 'main' }, entry);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'assistant_text');
+  assert.equal('usage' in events[0], false, 'usage must not be an own property when message.usage is absent');
+});
+
+test('malformed usage values normalize to 0', () => {
+  const graph = new SessionGraph('s');
+  const entry = {
+    parentUuid: null,
+    isSidechain: false,
+    type: 'assistant',
+    message: {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'garbage usage' }],
+      usage: {
+        input_tokens: 'garbage',
+        output_tokens: null,
+        cache_read_input_tokens: undefined,
+        cache_creation_input_tokens: NaN,
+      },
+    },
+    uuid: 'u-badusage',
+    timestamp: '2026-07-01T10:00:00.000Z',
+    sessionId: 's',
+    cwd: '/home/user/demo',
+    version: '2.1.180',
+  };
+
+  const events = graph.applyEntry({ kind: 'main' }, entry);
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].usage, { input: 0, output: 0, cacheRead: 0, cacheCreate: 0 });
+});

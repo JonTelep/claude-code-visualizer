@@ -13,7 +13,10 @@
 //
 // Also exports stub EventSource and fetch, and counting wrappers for
 // setInterval/clearInterval, so tests can assert the "exactly one timer /
-// exactly one open stream" invariants mechanically.
+// exactly one open stream" invariants mechanically. Also installs a stub
+// `Notification` (permission state + `requestPermission()` + an
+// `instances` list of fired notifications) so the opt-in browser
+// notification feature can be exercised without a real Notification API.
 
 class StubNode {
   constructor(tagName) {
@@ -267,6 +270,35 @@ StubEventSource.openCount = 0;
 StubEventSource.closeCount = 0;
 
 /**
+ * Stub `Notification`. Test-controlled: `.permission` starts `'default'`;
+ * `requestPermission()` resolves it to `'granted'` (set
+ * `StubNotification._nextPermission` beforehand to simulate a denial) and
+ * returns that value as a Promise, matching the real API. Every
+ * construction is recorded as `{title, options}` in `.instances` so tests
+ * can assert exactly how many (and which) notifications fired. `_reset()`
+ * restores the class to its initial state between tests.
+ */
+export class StubNotification {
+  constructor(title, options) {
+    this.title = title;
+    this.options = options;
+    StubNotification.instances.push({ title, options });
+  }
+
+  static requestPermission() {
+    StubNotification.permission = StubNotification._nextPermission;
+    return Promise.resolve(StubNotification.permission);
+  }
+
+  static _reset() {
+    StubNotification.permission = 'default';
+    StubNotification._nextPermission = 'granted';
+    StubNotification.instances = [];
+  }
+}
+StubNotification._reset();
+
+/**
  * Install a fresh DOM stub (document + window) on globalThis, plus a
  * counting fetch stub returning `sessionsResponse` and the StubEventSource
  * class. Also wraps setInterval/clearInterval with counters so tests can
@@ -336,10 +368,13 @@ export function installDomStub(opts = {}) {
     realClearInterval(id);
   };
 
+  StubNotification._reset();
+
   const previous = {
     document: globalThis.document,
     window: globalThis.window,
     EventSource: globalThis.EventSource,
+    Notification: globalThis.Notification,
     fetch: globalThis.fetch,
     setInterval: globalThis.setInterval,
     clearInterval: globalThis.clearInterval,
@@ -349,6 +384,7 @@ export function installDomStub(opts = {}) {
   globalThis.document = document;
   globalThis.window = window;
   globalThis.EventSource = StubEventSource;
+  globalThis.Notification = StubNotification;
   globalThis.fetch = fetchStub;
   globalThis.setInterval = countingSetInterval;
   globalThis.clearInterval = countingClearInterval;
@@ -362,6 +398,7 @@ export function installDomStub(opts = {}) {
     window,
     localStorage,
     EventSource: StubEventSource,
+    Notification: StubNotification,
     fetchCalls,
     setSessionsResponse(next) {
       sessionsResponse = next;
@@ -371,6 +408,7 @@ export function installDomStub(opts = {}) {
       globalThis.document = previous.document;
       globalThis.window = previous.window;
       globalThis.EventSource = previous.EventSource;
+      globalThis.Notification = previous.Notification;
       globalThis.fetch = previous.fetch;
       globalThis.setInterval = previous.setInterval;
       globalThis.clearInterval = previous.clearInterval;

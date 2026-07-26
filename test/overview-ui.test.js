@@ -18,6 +18,10 @@ import {
   runningSubagentTree,
   createModel,
   applyEvent,
+  totalTokens,
+  needsAttention,
+  ATTENTION_AFTER_MS,
+  sessionMatchesFilter,
 } from '../public/app.js';
 
 const SLUG = '-home-user-demo';
@@ -278,6 +282,49 @@ test('overview-ui: skillCountsSorted orders by count desc, then name asc on ties
   ]);
 });
 
+test('overview-ui: assistant_text usage accumulates per session; sessions without usage contribute 0', () => {
+  const model = createOverviewModel();
+
+  function assistantText(uuid, usage) {
+    const event = { type: 'assistant_text', source: 'main', ts: '2024-01-01T00:00:00.000Z', uuid, text: 'hi' };
+    if (usage !== undefined) event.usage = usage;
+    return event;
+  }
+
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_A, assistantText('u1', { input: 1000, output: 200, cacheRead: 0, cacheCreate: 0 })));
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_A, assistantText('u2', { input: 500, output: 50, cacheRead: 0, cacheCreate: 0 })));
+
+  // No usage on this session at all -- it must simply not appear in model.tokens.
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_B, assistantText('u3', undefined)));
+
+  const keyA = `${SLUG}/${SESSION_A}`;
+  const keyB = `${SLUG}/${SESSION_B}`;
+
+  assert.deepEqual(model.tokens.get(keyA), { input: 1500, output: 250 });
+  assert.equal(model.tokens.has(keyB), false, 'a session with no usage-bearing events must not gain a tokens entry');
+});
+
+test('overview-ui: totalTokens sums live sessions only, excluding dead sessions even with stale token data', () => {
+  const model = createOverviewModel();
+
+  applyOverviewEvent(
+    model,
+    snapshotEvent([
+      { projectSlug: SLUG, sessionId: SESSION_A, title: 'live', cwd: '/x', mtimeMs: 1, sizeBytes: 1, live: true },
+      { projectSlug: SLUG, sessionId: SESSION_B, title: 'dead', cwd: '/y', mtimeMs: 1, sizeBytes: 1, live: false },
+    ])
+  );
+
+  function assistantText(uuid, usage) {
+    return { type: 'assistant_text', source: 'main', ts: '2024-01-01T00:00:00.000Z', uuid, text: 'hi', usage };
+  }
+
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_A, assistantText('u1', { input: 1000, output: 200, cacheRead: 0, cacheCreate: 0 })));
+  applyOverviewEvent(model, sessionEvent(SLUG, SESSION_B, assistantText('u2', { input: 9000, output: 9000, cacheRead: 0, cacheCreate: 0 })));
+
+  assert.deepEqual(totalTokens(model), { input: 1000, output: 200 }, 'the dead session must be excluded even though it has token data');
+});
+
 test('overview-ui: skillCountsSorted merges availableSkills as zero-count rows, used skills unaffected', () => {
   const model = createOverviewModel();
 
@@ -301,4 +348,88 @@ test('overview-ui: skillCountsSorted merges availableSkills as zero-count rows, 
     ['alpha', 0],
     ['verify', 0],
   ]);
+});
+
+test('overview-ui: needsAttention scans running-item age only, deliberately ignoring liveness', () => {
+  const now = Date.parse('2024-01-01T00:10:00.000Z');
+
+  // A running item aged 3 minutes past the threshold -> true.
+  const stuckModel = createModel();
+  applyEvent(stuckModel, {
+    type: 'tool_start',
+    source: 'main',
+    ts: '2024-01-01T00:07:00.000Z', // 3 minutes before `now`
+    toolUseId: 't1',
+    name: 'Bash',
+    input: {},
+  });
+  assert.equal(needsAttention(stuckModel, now), true, 'a running item older than ATTENTION_AFTER_MS must flag attention');
+
+  // A running item aged only 1 minute -> false.
+  const freshModel = createModel();
+  applyEvent(freshModel, {
+    type: 'tool_start',
+    source: 'main',
+    ts: '2024-01-01T00:09:00.000Z', // 1 minute before `now`
+    toolUseId: 't2',
+    name: 'Bash',
+    input: {},
+  });
+  assert.equal(needsAttention(freshModel, now), false, 'a running item younger than ATTENTION_AFTER_MS must not flag attention');
+
+  // Only settled (non-running) items, however old -> false.
+  const settledModel = createModel();
+  applyEvent(settledModel, {
+    type: 'tool_start',
+    source: 'main',
+    ts: '2024-01-01T00:00:00.000Z',
+    toolUseId: 't3',
+    name: 'Bash',
+    input: {},
+  });
+  applyEvent(settledModel, {
+    type: 'tool_end',
+    source: 'main',
+    ts: '2024-01-01T00:00:05.000Z',
+    toolUseId: 't3',
+    isError: false,
+    result: 'ok',
+  });
+  assert.equal(needsAttention(settledModel, now), false, 'a settled item must never flag attention, no matter its age');
+
+  // Exactly at the boundary is not "more than" the threshold -> false.
+  const boundaryModel = createModel();
+  applyEvent(boundaryModel, {
+    type: 'tool_start',
+    source: 'main',
+    ts: new Date(now - ATTENTION_AFTER_MS).toISOString(),
+    toolUseId: 't4',
+    name: 'Bash',
+    input: {},
+  });
+  assert.equal(needsAttention(boundaryModel, now), false, 'exactly ATTENTION_AFTER_MS is not "more than" the threshold');
+
+  // needsAttention takes no opinion on liveness -- it has no `live` field
+  // to consult; that gate belongs entirely to the call site.
+  assert.equal('live' in stuckModel, false, 'session models must carry no live field');
+});
+
+test('overview-ui: sessionMatchesFilter -- empty filter, title/slug/cwd match case-insensitively, no-match, null title', () => {
+  const session = {
+    projectSlug: SLUG,
+    sessionId: SESSION_A,
+    title: 'Fix the tailer bug',
+    cwd: '/home/user/demo',
+  };
+
+  assert.equal(sessionMatchesFilter(session, ''), true, 'empty filter matches everything');
+  assert.equal(sessionMatchesFilter(session, 'TAILER'), true, 'title match is case-insensitive');
+  assert.equal(sessionMatchesFilter(session, 'home-user-demo'), true, 'slug match');
+  assert.equal(sessionMatchesFilter(session, '/HOME/user/DEMO'), true, 'cwd match is case-insensitive');
+  assert.equal(sessionMatchesFilter(session, 'nonexistent'), false, 'no match returns false');
+
+  const noTitle = { projectSlug: SLUG, sessionId: SESSION_B, title: null, cwd: '/home/user/demo' };
+  assert.equal(sessionMatchesFilter(noTitle, ''), true, 'empty filter still matches with null title');
+  assert.equal(sessionMatchesFilter(noTitle, 'anything'), false, 'null title handled without throwing, no match');
+  assert.equal(sessionMatchesFilter(noTitle, 'demo'), true, 'cwd still matches when title is null');
 });
